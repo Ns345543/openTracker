@@ -1,0 +1,36 @@
+﻿.lg-select.ot-picker {
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  min-width:0;max-width:100%;height:34px;padding:0 11px;
+  background:#131820;border:1px solid #394454;border-radius:7px;
+  color:#e8eff9;cursor:pointer;text-align:left;font-weight:500;
+}
+.ot-picker span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.ot-picker::after {
+  content:'';width:6px;height:6px;flex:none;border-right:1.6px solid #a8bdcf;
+  border-bottom:1.6px solid #a8bdcf;transform:translateY(-2px) rotate(45deg);
+}
+.ot-picker.sm {height:28px;}
+.ot-picker:disabled {opacity:.65;cursor:default;}
+.ot-picker:hover:not(:disabled) {border-color:#69809a;}
+.ot-picker[aria-expanded=true],.ot-picker:focus-visible {border-color:#54b8ed;outline:none;box-shadow:0 0 0 2px #38bdf81c;}
+.ot-picker[aria-expanded=true]::after {transform:translateY(2px) rotate(225deg);border-color:#62ccff;}
+.ot-options {
+  position:fixed;z-index:10000;max-height:300px;overflow-y:auto;overscroll-behavior:contain;
+  padding:4px;background:#1c222c;border:1px solid #3e4b5f;border-radius:9px;
+  box-shadow:0 9px 24px #0008;scrollbar-width:thin;
+}
+.ot-options::-webkit-scrollbar {width:5px;}
+.ot-options::-webkit-scrollbar-thumb {background:#536176;border-radius:4px;}
+.ot-options [role=option] {
+  position:relative;padding:8px 30px 8px 10px;cursor:pointer;
+  border-radius:6px;font-size:12px;font-weight:500;color:#e6ecf6;overflow-wrap:anywhere;
+}
+.ot-options small {display:block;color:#aab8ca;font-weight:400;font-size:11px;margin-top:1px;}
+.ot-options [role=option]:hover,.ot-options .pointed {background:#2b3543;}
+.ot-options [aria-selected=true] {background:#183c54;color:#a9e5ff;}
+.ot-options [aria-selected=true] small {color:#bed8ea;}
+.ot-options [aria-selected=true]::after {
+  content:'';position:absolute;top:50%;right:13px;width:5px;height:10px;
+  border:solid #72d7ff;border-width:0 2px 2px 0;transform:translateY(-65%) rotate(45deg);
+}
+#qualityLabel2 {display:block;font-weight:500;font-size:12px;margin:10px 0 5px;color:#c6d2e3;}

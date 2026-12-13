@@ -1,0 +1,62 @@
+/* Motion polish informed by unslop by Damir Sokolovsky (CC BY 4.0). */
+:root {
+  --ot-motion-ease: cubic-bezier(.22,1,.36,1);
+  --ot-motion-press: 130ms;
+  --ot-motion-entry: 170ms;
+}
+
+#app button:focus-visible, #app summary:focus-visible, #app input[type="range"]:focus-visible {
+  outline: 1px solid var(--text-primary);
+  outline-offset: 2px;
+}
+#app button:disabled { cursor: default; }
+
+@keyframes ot-menu-in {
+  from { opacity: 0; transform: translateY(var(--menu-entry-offset, -3px)); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes ot-status-in {
+  from { opacity: .55; }
+  to { opacity: 1; }
+}
+
+.ot-options[data-side="above"] { --menu-entry-offset: 3px; }
+.ot-options { animation: ot-menu-in var(--ot-motion-entry) var(--ot-motion-ease); }
+#message2:not([hidden]), .note.done, .note.bad:not([hidden]) {
+  animation: ot-status-in var(--ot-motion-entry) var(--ot-motion-ease);
+}
+.ot-options [role="option"] { transition: background-color 100ms var(--ot-motion-ease); }
+.ot-picker::after { transition: transform var(--ot-motion-press) var(--ot-motion-ease); }
+#app button:not(:disabled) {
+  transition: color var(--ot-motion-press) var(--ot-motion-ease),
+    background-color var(--ot-motion-press) var(--ot-motion-ease),
+    border-color var(--ot-motion-press) var(--ot-motion-ease),
+    transform var(--ot-motion-press) var(--ot-motion-ease);
+}
+#app button:not(:disabled):active { transform: scale(.98); }
+
+#modes { position: relative; isolation: isolate; }
+#modes::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(50% - .5px);
+  border-radius: 999px;
+  background: var(--text-primary);
+  pointer-events: none;
+  transition: transform 190ms var(--ot-motion-ease);
+}
+#modes[data-mode="2d"]::before { transform: translateX(calc(100% + 1px)); }
+#app #modes .seg { position: relative; background: transparent; box-shadow: none; }
+#modes .seg:not(.active):hover { color: var(--text-primary); }
+
+#bar {
+  width: 100%;
+  transform: scaleX(.02);
+  transform-origin: left center;
+  transition: transform var(--ot-motion-entry) var(--ot-motion-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #app button:not(:disabled):active { transform: none; }
+}

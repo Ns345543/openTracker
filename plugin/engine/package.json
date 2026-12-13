@@ -1,0 +1,9 @@
+{
+  "name": "opentracker-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline computer vision and 3D SfM engine for openTracker",
+  "dependencies": {
+    "@techstark/opencv-js": "^5.0.0-release.1"
+  }
+}

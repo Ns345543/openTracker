@@ -1,0 +1,553 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+const { loadCV, Tracker } = require('./tracker');
+const { solveFast, triangulateMulti } = require('./sfm');
+const video = require('./video');
+
+function emit(obj) {
+  process.stdout.write(JSON.stringify(obj) + '\n');
+}
+
+function parseArgs(argv) {
+  const cmd = argv[0];
+  const flags = {};
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next != null && !next.startsWith('--')) {
+        flags[key] = next;
+        i++;
+      } else {
+        flags[key] = true;
+      }
+    }
+  }
+  return { cmd, flags };
+}
+
+function saveTracks(prefix, meta, tracks) {
+  let totalFloats = 0;
+  for (let i = 0; i < tracks.length; i++) totalFloats += tracks[i].pts.length;
+  const bin = new Float32Array(totalFloats);
+  let offset = 0;
+  const entries = tracks.map((tr) => {
+    bin.set(tr.pts, offset);
+    offset += tr.pts.length;
+    return { id: tr.id, start: tr.start, len: tr.len };
+  });
+  fs.writeFileSync(prefix + '.json', JSON.stringify({ ...meta, tracks: entries }));
+  fs.writeFileSync(
+    prefix + '.bin',
+    Buffer.from(bin.buffer, bin.byteOffset, bin.byteLength)
+  );
+}
+
+function loadTracks(prefix) {
+  const meta = JSON.parse(fs.readFileSync(prefix + '.json', 'utf8'));
+  const raw = fs.readFileSync(prefix + '.bin');
+  const floats = new Float32Array(
+    raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+  );
+  let offset = 0;
+  const tracks = meta.tracks.map((tr) => {
+    const pts = floats.subarray(offset, offset + tr.len * 2);
+    offset += tr.len * 2;
+    return { id: tr.id, start: tr.start, len: tr.len, pts };
+  });
+  return { ...meta, tracks };
+}
+
+function pointInPoly(px, py, poly) {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0], yi = poly[i][1];
+    const xj = poly[j][0], yj = poly[j][1];
+    const hit =
+      yi > py !== yj > py &&
+      px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (hit) inside = !inside;
+  }
+  return inside;
+}
+
+/**
+ * Filter out tracks overlapping user-drawn ignore masks.
+ * Each ignore entry: { poly: [[x,y],...], scope: 'clip'|'frame', frame: number }
+ */
+function applyIgnore(tracks, ignores) {
+  if (!ignores || !ignores.length) return tracks;
+  return tracks.filter((tr) => {
+    for (let g = 0; g < ignores.length; g++) {
+      const ig = ignores[g];
+      if (!ig.poly || ig.poly.length < 3) continue;
+      if (ig.scope === 'frame' && ig.frame != null) {
+        const rel = ig.frame - tr.start;
+        if (rel >= 0 && rel < tr.len) {
+          if (pointInPoly(tr.pts[rel * 2], tr.pts[rel * 2 + 1], ig.poly)) {
+            return false;
+          }
+        }
+      } else {
+        for (let k = 0; k < tr.len; k++) {
+          if (pointInPoly(tr.pts[k * 2], tr.pts[k * 2 + 1], ig.poly)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  });
+}
+
+function solveWorker(tracksPrefix, k1, fov, outPath, keepShort = true) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      __filename,
+      'solve-k1',
+      '--tracks', tracksPrefix,
+      '--k1', String(k1),
+      '--fov', String(fov || 60),
+      '--out', outPath,
+    ];
+    if (!keepShort) args.push('--strict');
+    const child = spawn(process.execPath, args, {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        reject(new Error(`solve-k1 (${k1}) failed: ${err.trim()}`));
+        return;
+      }
+      try {
+        const lines = out.trim().split('\n');
+        resolve(JSON.parse(lines[lines.length - 1]));
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+async function runLensSearch(tracksPrefix, data, fov, tmpPrefix) {
+  const coarseGrid = [0, 0.15, 0.3, 0.45];
+  const coarseRes = await Promise.all(
+    coarseGrid.map((k1, i) =>
+      solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.c${i}.json`).catch(() => null)
+    )
+  );
+  let best = null;
+  for (let i = 0; i < coarseRes.length; i++) {
+    const r = coarseRes[i];
+    if (r && r.ok && (!best || r.consistency > best.consistency)) {
+      best = r;
+    }
+  }
+  if (!best) {
+    return solveFast(data.tracks, data.width, data.height, {
+      frames: data.frames,
+      fov,
+      k1: 0,
+    });
+  }
+
+  const fineGrid = [best.k1 - 0.075, best.k1 + 0.075].filter((v) => v >= -0.2 && v <= 0.8);
+  const fineRes = await Promise.all(
+    fineGrid.map((k1, i) =>
+      solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.f${i}.json`).catch(() => null)
+    )
+  );
+  let bestFile = best.outPath;
+  for (const r of fineRes) {
+    if (r && r.ok && r.consistency > best.consistency) {
+      best = r;
+      bestFile = r.outPath;
+    }
+  }
+  const solve = JSON.parse(fs.readFileSync(bestFile, 'utf8'));
+  for (let i = 0; i < coarseGrid.length; i++) {
+    try { fs.unlinkSync(`${tmpPrefix}.c${i}.json`); } catch (_) {}
+  }
+  for (let i = 0; i < fineGrid.length; i++) {
+    try { fs.unlinkSync(`${tmpPrefix}.f${i}.json`); } catch (_) {}
+  }
+  return solve;
+}
+
+async function cmdProbe(flags) {
+  if (!flags.input) throw new Error('--input is required');
+  const info = video.probeSize(flags.input);
+  emit({ ok: true, ...info });
+}
+
+async function cmdAnalyze(flags) {
+  const input = flags.input;
+  const outPath = flags.out;
+  if (!input || !outPath) throw new Error('--input and --out are required');
+
+  const start = flags.start ? parseFloat(flags.start) : 0;
+  const duration = flags.duration ? parseFloat(flags.duration) : 0;
+  const fps = flags.fps ? parseFloat(flags.fps) : 0;
+  const width = flags.width ? parseInt(flags.width, 10) : 960;
+  const features = flags.features ? parseInt(flags.features, 10) : 800;
+  const fov = flags.fov ? parseFloat(flags.fov) : 60;
+  const useLens = !!flags.lens;
+  const previewsDir = flags.previews || null;
+
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  emit({ stage: 'probe', pct: 2, msg: 'Inspecting clip metadata' });
+  const srcInfo = video.probeSize(input);
+  const rawFps = fps > 0 ? fps : srcInfo.fps || 30;
+  // On high-fps sources (>= 48 fps) with <= 720p quality target, cap analysis at half rate for speed on low-end CPUs
+  const effFps = width <= 720 && rawFps >= 48 ? rawFps * 0.5 : rawFps;
+  const effDur = duration > 0 ? duration : Math.max(0, srcInfo.duration - start);
+  const estFrames = Math.max(1, Math.round(effDur * effFps));
+  const autoFeatures = flags.features
+    ? features
+    : (width <= 540 ? 480 : width <= 720 ? 640 : 850);
+
+  const cv = await loadCV();
+  let tracker = null;
+  let actualW = width;
+  let actualH = Math.round((width * srcInfo.height) / Math.max(1, srcInfo.width));
+
+  emit({ stage: 'track', pct: 8, frames: estFrames, msg: 'Tracking 2D features' });
+  const decInfo = await video.decodeAndPreview(
+    input,
+    { start, duration, fps: effFps, width, previewsDir, maxSide: 640 },
+    (gray, frameIdx, w, h) => {
+      if (!tracker) {
+        actualW = w;
+        actualH = h;
+        tracker = new Tracker(cv, w, h, { targetFeatures: autoFeatures });
+      }
+      tracker.step(gray);
+      if (frameIdx % 2 === 0 || frameIdx === estFrames - 1) {
+        const frac = Math.min(1, (frameIdx + 1) / estFrames);
+        emit({
+          stage: 'track',
+          pct: Math.round(10 + frac * 45),
+          frame: frameIdx + 1,
+          frames: estFrames,
+          total: estFrames,
+          pts: tracker.sample(60),
+        });
+      }
+    }
+  );
+
+  const tracks = tracker ? tracker.finish(true) : [];
+  if (tracker) tracker.dispose();
+
+  const tracksPrefix = outPath.replace(/\.json$/i, '') + '.tracks';
+  const meta = {
+    width: actualW,
+    height: actualH,
+    srcWidth: decInfo.srcWidth,
+    srcHeight: decInfo.srcHeight,
+    fps: decInfo.fps,
+    frames: decInfo.frames,
+    fov,
+  };
+  saveTracks(tracksPrefix, meta, tracks);
+
+  emit({ stage: 'solve', pct: 60, msg: 'Solving 3D camera trajectory' });
+  let solve;
+  if (useLens) {
+    solve = await runLensSearch(
+      tracksPrefix,
+      { ...meta, tracks },
+      fov,
+      outPath + '.lens'
+    );
+  } else {
+    solve = solveFast(tracks, actualW, actualH, {
+      frames: decInfo.frames,
+      fov,
+      k1: 0,
+      onProgress: (p) => {
+        emit({ stage: 'solve', pct: Math.round(60 + p * 35) });
+      },
+    });
+  }
+
+  solve.fps = decInfo.fps;
+  solve.srcWidth = decInfo.srcWidth;
+  solve.srcHeight = decInfo.srcHeight;
+  solve.tracksPrefix = tracksPrefix;
+  fs.writeFileSync(outPath, JSON.stringify(solve));
+
+  emit({ stage: 'done', pct: 100 });
+  emit({
+    ok: solve.ok,
+    out: outPath,
+    tracksPrefix,
+    width: actualW,
+    height: actualH,
+    frames: decInfo.frames,
+    points: solve.points ? solve.points.length : 0,
+    rms: solve.stats ? solve.stats.rms : 0,
+    error: solve.error || null,
+  });
+}
+
+async function cmdResolve(flags) {
+  const tracksPrefix = flags.tracks;
+  const ignorePath = flags.ignore;
+  const outPath = flags.out;
+  if (!tracksPrefix || !outPath) {
+    throw new Error('--tracks and --out are required');
+  }
+
+  emit({ stage: 'solve', pct: 15, msg: 'Filtering ignored tracks' });
+  const data = loadTracks(tracksPrefix);
+  const ignores = ignorePath && fs.existsSync(ignorePath)
+    ? JSON.parse(fs.readFileSync(ignorePath, 'utf8'))
+    : [];
+  const filtered = applyIgnore(data.tracks, ignores);
+  const fov = flags.fov ? parseFloat(flags.fov) : data.fov || 60;
+  const k1 = flags.k1 != null ? parseFloat(flags.k1) : 0;
+
+  const solve = solveFast(filtered, data.width, data.height, {
+    frames: data.frames,
+    fov,
+    k1,
+    onProgress: (p) => emit({ stage: 'solve', pct: Math.round(20 + p * 75) }),
+  });
+  solve.fps = data.fps;
+  solve.srcWidth = data.srcWidth;
+  solve.srcHeight = data.srcHeight;
+  solve.tracksPrefix = tracksPrefix;
+  fs.writeFileSync(outPath, JSON.stringify(solve));
+
+  emit({ stage: 'done', pct: 100 });
+  emit({
+    ok: solve.ok,
+    out: outPath,
+    points: solve.points ? solve.points.length : 0,
+    rms: solve.stats ? solve.stats.rms : 0,
+    error: solve.error || null,
+  });
+}
+
+async function cmdSolveK1(flags) {
+  const tracksPrefix = flags.tracks;
+  const k1 = parseFloat(flags.k1 || '0');
+  const fov = parseFloat(flags.fov || '60');
+  const outPath = flags.out;
+  const data = loadTracks(tracksPrefix);
+  const solve = solveFast(data.tracks, data.width, data.height, {
+    frames: data.frames,
+    fov,
+    k1,
+  });
+  fs.writeFileSync(outPath, JSON.stringify(solve));
+  emit({
+    ok: !!solve.ok,
+    k1,
+    consistency: solve.stats ? solve.stats.consistency : 0,
+    outPath,
+  });
+}
+
+/**
+ * Measure depth z at a clicked spot using local 3x3 Lucas-Kanade flow over neighboring frames
+ * (or fallback to nearby solved 3D points when raw media is unavailable).
+ */
+async function cmdDepth(flags) {
+  const solvePath = flags.solve;
+  const frameIdx = parseInt(flags.frame || '0', 10);
+  const cxPt = parseFloat(flags.x || '0');
+  const cyPt = parseFloat(flags.y || '0');
+  const input = flags.input;
+  if (!solvePath) throw new Error('--solve is required');
+
+  const solve = JSON.parse(fs.readFileSync(solvePath, 'utf8'));
+  const cam0 = solve.cams && solve.cams[frameIdx];
+  if (!cam0) {
+    emit({ ok: false, error: 'Invalid frame index' });
+    return;
+  }
+
+  // Try local LK optical flow around clicked (x, y) if source video is available
+  if (input && fs.existsSync(input)) {
+    try {
+      const fps = solve.fps || 30;
+      const winHalf = 4;
+      const startFr = Math.max(0, frameIdx - winHalf);
+      const endFr = Math.min(solve.frames - 1, frameIdx + winHalf);
+      const numFr = endFr - startFr + 1;
+      if (numFr >= 3) {
+        const grayFrames = [];
+        await video.decodeGray(
+          input,
+          {
+            start: startFr / fps,
+            duration: (numFr + 0.5) / fps,
+            fps,
+            width: solve.width,
+          },
+          (gray) => {
+            if (grayFrames.length < numFr) grayFrames.push(gray);
+          }
+        );
+
+        const refLocal = frameIdx - startFr;
+        if (grayFrames[refLocal]) {
+          const cv = await loadCV();
+          const W = solve.width, H = solve.height;
+          const seedPts = [];
+          const step = Math.max(6, Math.round(W * 0.015));
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const px = Math.max(6, Math.min(W - 7, cxPt + dx * step));
+              const py = Math.max(6, Math.min(H - 7, cyPt + dy * step));
+              seedPts.push([px, py]);
+            }
+          }
+
+          const tracksBySeed = seedPts.map(([px, py]) => [{ fr: frameIdx, uv: [px, py] }]);
+          const win = new cv.Size(21, 21);
+          const criteria = new cv.TermCriteria(
+            (cv.TermCriteria_COUNT || 1) + (cv.TermCriteria_EPS || 2),
+            30,
+            0.01
+          );
+
+          function traceDirection(dir) {
+            let prevG = new cv.Mat(H, W, cv.CV_8UC1);
+            prevG.data.set(grayFrames[refLocal]);
+            let curPts = seedPts.map((p) => p.slice());
+
+            for (let l = refLocal + dir; l >= 0 && l < grayFrames.length; l += dir) {
+              const curG = new cv.Mat(H, W, cv.CV_8UC1);
+              curG.data.set(grayFrames[l]);
+              const N = curPts.length;
+              const flat = new Float32Array(N * 2);
+              for (let i = 0; i < N; i++) {
+                flat[i * 2] = curPts[i][0];
+                flat[i * 2 + 1] = curPts[i][1];
+              }
+              const p0 = cv.matFromArray(N, 1, cv.CV_32FC2, flat);
+              const p1 = new cv.Mat();
+              const back = new cv.Mat();
+              const st1 = new cv.Mat();
+              const st2 = new cv.Mat();
+              const e1 = new cv.Mat();
+              const e2 = new cv.Mat();
+              cv.calcOpticalFlowPyrLK(prevG, curG, p0, p1, st1, e1, win, 5, criteria, 0);
+              cv.calcOpticalFlowPyrLK(curG, prevG, p1, back, st2, e2, win, 5, criteria, 0);
+
+              for (let i = 0; i < N; i++) {
+                if (!curPts[i]) continue;
+                const nx = p1.data32F[i * 2], ny = p1.data32F[i * 2 + 1];
+                const bx = back.data32F[i * 2], by = back.data32F[i * 2 + 1];
+                if (
+                  st1.data[i] === 1 &&
+                  st2.data[i] === 1 &&
+                  Math.hypot(bx - curPts[i][0], by - curPts[i][1]) < 0.9
+                ) {
+                  curPts[i] = [nx, ny];
+                  tracksBySeed[i].push({ fr: startFr + l, uv: [nx, ny] });
+                }
+              }
+              p0.delete(); p1.delete(); back.delete();
+              st1.delete(); st2.delete(); e1.delete(); e2.delete();
+              prevG.delete();
+              prevG = curG;
+            }
+            prevG.delete();
+          }
+
+          traceDirection(1);
+          traceDirection(-1);
+
+          const zSamples = [];
+          for (let i = 0; i < tracksBySeed.length; i++) {
+            const obs = tracksBySeed[i];
+            if (obs.length < 3) continue;
+            const camList = [];
+            const uvList = [];
+            for (const o of obs) {
+              if (solve.cams[o.fr]) {
+                camList.push(solve.cams[o.fr]);
+                uvList.push(o.uv);
+              }
+            }
+            const tri = triangulateMulti(camList, uvList, solve.f, solve.cx, solve.cy, solve.k1 || 0);
+            if (tri && tri.rms < 3.0) {
+              const pz =
+                cam0.R[6] * tri.X[0] + cam0.R[7] * tri.X[1] + cam0.R[8] * tri.X[2] + cam0.t[2];
+              if (pz > 0.2 && pz < 500) zSamples.push(pz);
+            }
+          }
+          if (zSamples.length >= 2) {
+            zSamples.sort((a, b) => a - b);
+            const med = zSamples[zSamples.length >> 1];
+            emit({ ok: true, z: med, n: zSamples.length });
+            return;
+          }
+        }
+      }
+    } catch (_) {
+      // Fall through to nearest solved point cloud depth
+    }
+  }
+
+  // Fallback: inverse-distance weighted depth from nearest solved 3D landmarks
+  const scored = [];
+  for (let i = 0; i < (solve.points || []).length; i++) {
+    const pt = solve.points[i].p;
+    const px = cam0.R[0] * pt[0] + cam0.R[1] * pt[1] + cam0.R[2] * pt[2] + cam0.t[0];
+    const py = cam0.R[3] * pt[0] + cam0.R[4] * pt[1] + cam0.R[5] * pt[2] + cam0.t[1];
+    const pz = cam0.R[6] * pt[0] + cam0.R[7] * pt[1] + cam0.R[8] * pt[2] + cam0.t[2];
+    if (pz <= 0.2) continue;
+    const u = solve.cx + solve.f * (px / pz);
+    const v = solve.cy + solve.f * (py / pz);
+    scored.push({ d2: (u - cxPt) ** 2 + (v - cyPt) ** 2, z: pz });
+  }
+  if (!scored.length) {
+    emit({ ok: true, z: 10, n: 0 });
+    return;
+  }
+  scored.sort((a, b) => a.d2 - b.d2);
+  const kNear = scored.slice(0, Math.min(8, scored.length));
+  const zs = kNear.map((s) => s.z).sort((a, b) => a - b);
+  emit({ ok: true, z: zs[zs.length >> 1], n: zs.length });
+}
+
+async function cmdThumb(flags) {
+  const input = flags.input;
+  const out = flags.out;
+  if (!input || !out) throw new Error('--input and --out are required');
+  const start = flags.start ? parseFloat(flags.start) : 0;
+  await video.extractThumb(input, start, out);
+  emit({ ok: true, out });
+}
+
+async function main() {
+  const { cmd, flags } = parseArgs(process.argv.slice(2));
+  if (cmd === 'probe') return cmdProbe(flags);
+  if (cmd === 'thumb') return cmdThumb(flags);
+  if (cmd === 'analyze') return cmdAnalyze(flags);
+  if (cmd === 'resolve') return cmdResolve(flags);
+  if (cmd === 'depth') return cmdDepth(flags);
+  if (cmd === 'solve-k1') return cmdSolveK1(flags);
+  throw new Error(`Unknown command: ${cmd || '(none)'}`);
+}
+
+main().catch((err) => {
+  emit({ ok: false, error: err && err.message ? err.message : String(err) });
+  process.exit(1);
+});

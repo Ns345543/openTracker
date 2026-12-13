@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>openTracker 3D</title>
+  <link rel="stylesheet" href="./css/style.css">
+  <link rel="stylesheet" href="./css/responsive.css">
+  <link rel="stylesheet" href="./css/tracker2d.css?v=5">
+  <link rel="stylesheet" href="./css/pickers.css">
+  <link rel="stylesheet" href="./css/monochrome.css?v=2">
+  <link rel="stylesheet" href="./css/motion.css?v=2">
+</head>
+<body data-theme="dark" data-power="css">
+  <div id="app">
+    <!-- HEADER -->
+    <header class="topbar lg-bar">
+      <div class="brand">
+        <img src="./icons/mark.svg" alt="" class="brand-icon" width="20" height="20">
+        <span class="brand-name">openTracker</span>
+      </div>
+      <div id="modes" class="lg-cluster" role="group" aria-label="Tracking tool">
+        <button class="seg active" id="mode3" aria-pressed="true">Track 3D</button>
+        <button class="seg" id="mode2" aria-pressed="false">Tracker 2D</button>
+      </div>
+    </header>
+    <div id="updateNotice" class="update-notice" role="status" hidden>
+      <span id="updateText"></span>
+      <button id="updateDownload" type="button">Download update</button>
+      <button id="updateDismiss" type="button" aria-label="Dismiss update notice">×</button>
+    </div>
+    <main id="screen2" class="screen">
+      <div class="tracker-scroll2">
+      <div class="two-grid">
+        <div class="two-stack">
+          <section class="lg-surface panel-card">
+            <div class="card-head"><span class="card-title" id="source2">1. Choose footage</span><button class="chip" id="load2">Load Clip</button></div>
+            <div id="stage2">
+              <p id="empty2">Select a video clip in the Premiere timeline.</p>
+              <canvas id="canvas2" hidden aria-label="Drag the target onto a detail in the preview"></canvas>
+            </div>
+            <div id="viewTools2" role="group" aria-label="Preview zoom" hidden>
+              <button id="viewOut2" aria-label="Zoom out" title="Zoom out">&minus;</button>
+              <output id="viewLevel2" aria-live="polite">100%</output>
+              <button id="viewIn2" aria-label="Zoom in" title="Zoom in">+</button>
+              <button id="viewFit2" title="Fit the entire frame">Fit</button>
+              <button id="viewPan2" aria-pressed="false" title="Drag to pan, or hold Shift while dragging">Pan</button>
+            </div>
+            <div class="scrubber-bar" id="scrub2" hidden>
+              <button class="step-btn" id="prev2" aria-label="Previous frame">&lsaquo;</button>
+              <input id="frame2" class="lg-range flex-1" type="range" min="0" value="0" aria-label="Frame">
+              <button class="step-btn" id="next2" aria-label="Next frame">&rsaquo;</button>
+              <span id="count2"></span>
+            </div>
+          </section>
+          <section class="lg-surface panel-card">
+            <div class="card-head"><span class="card-title">2. Track a detail</span><button id="reset2" class="chip">Reset</button></div>
+            <div id="types2" role="group" aria-label="Tracking properties">
+              <button type="button" data-type="position" aria-pressed="true">Position</button>
+              <button type="button" data-type="rotation" aria-pressed="false">Rotation</button>
+              <button type="button" data-type="scale" aria-pressed="false">Scale</button>
+              <button type="button" data-type="perspective" aria-pressed="false" title="Track the perspective of a flat surface">Perspective</button>
+            </div>
+            <p class="instruction" id="hint2"></p>
+            <label id="qualityLabel2" for="quality2">Tracking quality</label>
+              <select id="quality2" class="lg-select" aria-label="Tracking quality">
+                <option value="balanced">Balanced</option><option value="accurate">Accurate - wider search</option>
+                <option value="fast">Fast - smaller search</option><option value="smooth">Smooth - reduce jitter</option>
+              </select>
+            <button class="lg-btn-primary w-full mt-8" id="track2" title="Track from the current frame toward the start and end of the clip" disabled>Track Position</button>
+            <button class="lg-btn-secondary w-full mt-8" id="stop2" hidden>Stop</button>
+            <progress id="progress2" hidden max="1"></progress>
+            <button class="chip mt-8" id="weak2" hidden>Review uncertain frames</button>
+          </section>
+        </div>
+        <div class="two-stack" id="output2">
+          <section class="lg-surface panel-card output-card2">
+            <div class="card-head">
+              <span class="card-title">3. Apply motion</span>
+              <button type="button" id="undo2" class="chip" disabled>Undo apply</button>
+            </div>
+            <div id="destination2">
+              <div class="output-row2">
+                <span class="sublabel">Premiere effect</span>
+                <button type="button" class="chip" id="lightPlayback2" title="Use built-in Motion, Smart keyframes, and no motion blur">Lighter playback</button>
+              </div>
+              <div class="lg-cluster" role="group" aria-label="Keyframe destination">
+                <button class="seg" aria-pressed="false" id="motion2">Motion</button>
+                <button class="seg active" aria-pressed="true" id="effect2">Transform</button>
+              </div>
+            </div>
+            <p class="instruction" id="warpHint2" hidden>Perspective uses a four-point warp. Transform only supports position, rotation and scale here.</p>
+            <div class="output-settings2">
+              <label class="sublabel" for="stride2">Keyframes</label>
+              <select id="stride2" class="lg-select" aria-label="Keyframe spacing">
+                <option value="0" selected>Smart - simplify motion</option><option value="1">Every frame</option><option value="2">Every 2 frames</option><option value="5">Every 5 frames</option>
+              </select>
+              <div id="blurOptions2" class="output-row2">
+                <label class="tiny-toggle"><input id="blur2" type="checkbox"> Motion blur</label>
+                <label id="shutterRow2" class="shutter-field2" hidden>Shutter angle
+                  <input id="shutter2" type="number" min="1" max="360" value="180" class="lg-select sm">
+                  <span aria-hidden="true">°</span>
+                </label>
+              </div>
+              <div id="zoomWrap2">
+                <label class="output-row2" title="Zoom to hide edges exposed by stabilization">Stabilize zoom
+                  <input type="range" min="50" max="400" value="100" id="zoom2" class="lg-range">
+                  <output id="zoomValue2">100%</output>
+                </label>
+              </div>
+            </div>
+            <div class="divider"></div>
+            <div class="card-head"><label class="card-title" for="layers2">Paste to</label><button id="refresh2" class="chip">Refresh layers</button></div>
+            <select class="lg-select" id="layers2" aria-label="Paste tracking target">
+              <option value="selection">Premiere selection</option>
+            </select>
+            <details class="mt-8" id="outputAdvanced2"><summary>Keyframe properties</summary>
+              <div id="keyframeProperties2" class="mt-8" role="group" aria-label="Keyframe properties">
+                <div class="keyframe-properties2">
+                  <label class="tiny-toggle"><input id="writePosition2" type="checkbox" checked> Position</label>
+                  <label class="tiny-toggle"><input id="writeRotation2" type="checkbox" checked> Rotation</label>
+                  <label class="tiny-toggle"><input id="writeScale2" type="checkbox" checked> Scale</label>
+                </div>
+              </div>
+            </details>
+          </section>
+        </div>
+      </div>
+      </div>
+      <div id="message2" role="status" hidden></div>
+      <div class="output-actions2" role="group" aria-label="Apply tracking results">
+        <button class="lg-btn-primary w-full" id="paste2" title="Paste motion onto a different, overlapping clip" disabled>Paste tracking</button>
+        <button class="lg-btn-secondary w-full" id="stabilize2" title="Apply inverse motion to the source clip" disabled>Stabilize</button>
+      </div>
+    </main>
+
+    <!-- SCREEN 1: IDLE / FOOTAGE READY -->
+    <main id="screenIdle" class="screen active">
+      <section id="cardSelection" class="lg-surface panel-card">
+        <div class="card-head">
+          <span class="card-title">1. Choose footage</span>
+          <div class="row-gap">
+            <span id="clipTrackBadge" class="meta-chip" hidden>V1</span>
+            <button type="button" id="btnRefreshClip" class="chip" title="Scan Premiere timeline for currently selected clip">Load Clip</button>
+          </div>
+        </div>
+        <div id="idleStage" class="idle-stage">
+          <img id="idleThumb" alt="Selected clip preview" hidden>
+          <div id="idleEmpty" class="idle-empty">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><path d="M10 9l5 3-5 3V9z"/></svg>
+            <span>Select a timeline clip, then click Load Clip.</span>
+          </div>
+        </div>
+        <div class="clip-summary" hidden>
+          <div id="bgName" class="clip-name">No clip selected</div>
+          <div id="bgMeta" class="clip-meta">Waiting for timeline selection</div>
+        </div>
+      </section>
+
+      <details open id="cardQuality" class="lg-surface panel-card">
+        <summary class="card-head">
+          <span class="card-title">Tracking quality</span>
+          <span id="qualityWidth" class="subhint">Balanced · 960 px</span>
+        </summary>
+        <div id="qPills" class="lg-cluster" role="group" aria-label="Tracking quality resolution">
+          <button type="button" class="seg" data-q="540" title="Lowest CPU &amp; RAM for low-end devices">Eco</button>
+          <button type="button" class="seg" data-q="720">Fast</button>
+          <button type="button" class="seg active" data-q="960">Balanced</button>
+          <button type="button" class="seg" data-q="1280">High</button>
+        </div>
+        <input type="hidden" id="quality" value="960">
+
+        <label class="lg-toggle-row mt-10">
+          <span class="toggle-copy">
+            <span class="toggle-title">Correct lens distortion</span>
+            <span class="toggle-sub">For wide-angle or action cameras</span>
+          </span>
+          <input type="checkbox" id="lensSearch" class="lg-switch-input">
+          <span class="lg-switch" aria-hidden="true"></span>
+        </label>
+      </details>
+
+      <div class="action-stack">
+        <button type="button" id="btnTrack" class="lg-btn-primary" disabled>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/></svg>
+          <span>Track 3D Camera</span>
+        </button>
+        <div id="cacheHint" class="note ok" hidden>
+          <span>Previous tracking available.</span>
+          <button type="button" id="btnReanalyse" class="link-btn">Re-analyse clip</button>
+        </div>
+        <div id="idleErr" class="note bad" hidden></div>
+      </div>
+    </main>
+
+    <!-- SCREEN 2: LIVE FEATURE TRACKING & SOLVE -->
+    <main id="screenWork" class="screen">
+      <section class="lg-surface panel-card work-card">
+        <div class="work-head">
+          <div>
+            <h2 id="wTitle" class="work-title">Tracking 2D features</h2>
+            <div id="wFrames" class="work-sub">Preparing frames</div>
+          </div>
+          <span id="wPct" class="work-pct">—</span>
+        </div>
+
+        <div id="liveStage" class="live-stage">
+          <img id="liveImg" alt="" hidden>
+          <canvas id="liveCv" width="640" height="360"></canvas>
+          <div id="liveWait" class="live-wait">Decoding frames locally…</div>
+        </div>
+
+        <div class="progress-track">
+          <div id="bar" class="progress-bar"></div>
+        </div>
+        <div class="work-foot">
+          <span id="wEta">Estimating time…</span>
+          <span id="wTime">0s</span>
+        </div>
+        <button type="button" id="btnCancel" class="lg-btn-secondary mt-8">Stop Analysis</button>
+      </section>
+    </main>
+
+    <!-- SCREEN 3: 3D TARGET PLACEMENT & LAYER ATTACH -->
+    <main id="screenPlace" class="screen">
+      <div id="placeGrid" class="place-grid">
+        <!-- LEFT / TOP: VIEWPORT & METHOD -->
+        <div class="place-stage-col">
+          <div class="place-toolbar">
+            <div id="targetsBar" class="target-tabs" role="tablist" aria-label="Tracked targets"></div>
+            <div class="toolbar-btns">
+              <button type="button" id="btnUndo" class="mini-btn" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+              </button>
+              <button type="button" id="btnRedo" class="mini-btn" title="Redo (Ctrl+Y)" aria-label="Redo" disabled>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+              </button>
+              <button type="button" id="btnClearSel" class="mini-btn" title="Clear target" aria-label="Clear target">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+              </button>
+              <button type="button" id="btnBackIdle" class="mini-btn" title="Back to Footage Selection">Clips</button>
+            </div>
+          </div>
+
+          <section id="viewWrap" class="lg-surface viewport-card">
+            <div class="view-hud-bar">
+              <div id="gizmoSeg" class="hud-cluster" role="group" aria-label="3D Gizmo tool">
+                <button type="button" class="hud-btn active" data-giz="move" title="Move Axes (W)">Move</button>
+                <button type="button" class="hud-btn" data-giz="rot" title="Rotate Rings (E)">Rotate</button>
+                <button type="button" class="hud-btn" data-giz="free" title="Free Plane &amp; Corner Scale (R)">Free</button>
+              </div>
+              <div class="hud-cluster">
+                <button type="button" id="btnZoomOut" class="hud-btn" title="Zoom out" aria-label="Zoom out">-</button>
+                <button type="button" id="zoomPill" class="hud-btn mono" title="Reset zoom">1x</button>
+                <button type="button" id="btnZoomIn" class="hud-btn" title="Zoom in" aria-label="Zoom in">+</button>
+              </div>
+            </div>
+
+            <div class="view-canvas-box">
+              <canvas id="view" width="640" height="360"></canvas>
+              <div id="stSurfaceChip" class="surface-chip">
+                <span id="stSurfaceTxt">Click anywhere on shot to place target</span>
+              </div>
+            </div>
+
+            <div class="scrubber-bar">
+              <button type="button" id="btnPrevFrame" class="step-btn" title="Previous frame" aria-label="Previous frame">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+              </button>
+              <input id="frameRange" class="lg-range flex-1" type="range" min="0" max="0" value="0" aria-label="Frame scrubber">
+              <button type="button" id="btnNextFrame" class="step-btn" title="Next frame" aria-label="Next frame">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+              </button>
+              <span id="frameReadout" class="frame-tc">1 / 1</span>
+            </div>
+          </section>
+
+          <section id="methodCard" class="lg-surface panel-card compact">
+            <div class="card-head">
+              <span class="card-title">2. Place target</span>
+              <label class="tiny-toggle">
+                <input type="checkbox" id="showPts" checked>
+                <span>Show points</span>
+              </label>
+            </div>
+            <div id="methodPills" class="lg-cluster" role="group" aria-label="Placement method">
+              <button type="button" class="seg active" data-m="auto">Auto Surface</button>
+              <button type="button" class="seg" data-m="draw">Draw Box</button>
+              <button type="button" class="seg" data-m="poly">Polygon</button>
+              <button type="button" class="seg" data-m="points">Points</button>
+            </div>
+            <p class="instruction" id="methodHint" aria-live="polite">Click a flat surface in the preview.</p>
+            <div id="ptUseRow" class="sub-pills mt-8">
+              <span class="subhint">Fit:</span>
+              <button type="button" class="chip active" data-pt="auto">Auto</button>
+              <button type="button" class="chip" data-pt="one">1 Point</button>
+              <button type="button" class="chip" data-pt="surface">Surface</button>
+              <button type="button" class="chip" data-pt="area">Whole Area</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- RIGHT / BOTTOM: LAYER ATTACH & INSPECTOR -->
+        <div class="place-inspector-col">
+          <section class="lg-surface panel-card attach-card">
+            <div class="card-head">
+              <span class="card-title">3. Attach layer</span>
+              <button type="button" id="btnRefreshLayers" class="chip">Refresh</button>
+            </div>
+            <select id="layerSel" class="lg-select" aria-label="Select Premiere layer to attach"></select>
+
+            <div class="grid-2 mt-8">
+              <div>
+                <span class="sublabel">Layer type</span>
+                <div id="kindSeg" class="lg-cluster sm" role="group" aria-label="Layer kind">
+                  <button type="button" class="seg active" data-k="graphic">Graphic</button>
+                  <button type="button" class="seg" data-k="video">Video</button>
+                  <button type="button" class="seg" data-k="text">Text</button>
+                </div>
+              </div>
+              <div>
+                <span class="sublabel">How it moves</span>
+                <div id="modeSeg" class="lg-cluster sm" role="group" aria-label="Track mode">
+                  <button type="button" class="seg active" data-mode="plane">3D Plane</button>
+                  <button type="button" class="seg" data-mode="stick">2D Stick</button>
+                </div>
+              </div>
+            </div>
+
+            <button type="button" id="btnAttach" class="lg-btn-primary w-full mt-10" disabled>Attach Layer</button>
+
+            <div class="row-between mt-8">
+              <button type="button" id="btnClear" class="btn-ghost-sm">Remove Tracking</button>
+              <button type="button" id="btnRestart" class="btn-ghost-sm">Reset Solve</button>
+            </div>
+            <div role="status" id="attachMsg" class="note mt-8">Choose a layer above your footage that overlaps it in time.</div>
+          </section>
+
+          <!-- 3D Fine-Tune -->
+          <details class="lg-surface panel-card compact" id="tunePanel">
+            <summary class="card-title clickable">Position, rotation &amp; shadow</summary>
+            <div class="tune-body mt-8">
+              <div class="xyz-block">
+                <span class="sublabel">Position Offset <span class="subhint">(drag label or scroll wheel)</span></span>
+                <div class="xyz-row">
+                  <label class="pf-wrap" title="Drag X or scroll wheel"><span class="ax ax-x">X</span><input id="pxN" class="pf" type="number" step="0.05" value="0"></label>
+                  <label class="pf-wrap" title="Drag Y or scroll wheel"><span class="ax ax-y">Y</span><input id="pyN" class="pf" type="number" step="0.05" value="0"></label>
+                  <label class="pf-wrap" title="Drag Z or scroll wheel"><span class="ax ax-z">Z</span><input id="pzN" class="pf" type="number" step="0.05" value="0"></label>
+                </div>
+              </div>
+
+              <div class="xyz-block">
+                <span class="sublabel">Tilt &amp; Spin (deg)</span>
+                <div class="xyz-row">
+                  <label class="pf-wrap" title="Drag X or scroll wheel"><span class="ax ax-x">X</span><input id="rxN" class="pf" type="number" step="1" min="-90" max="90" value="0"></label>
+                  <label class="pf-wrap" title="Drag Y or scroll wheel"><span class="ax ax-y">Y</span><input id="ryN" class="pf" type="number" step="1" min="-90" max="90" value="0"></label>
+                  <label class="pf-wrap" title="Drag Z or scroll wheel"><span class="ax ax-z">Z</span><input id="spinN" class="pf" type="number" step="1" min="-180" max="180" value="0"></label>
+                </div>
+              </div>
+
+              <div class="slider-row">
+                <span class="sublabel">Size</span>
+                <input id="size" class="lg-range flex-1" type="range" min="4" max="100" step="1" value="28" aria-label="Target box size">
+                <input id="sizeN" class="pf size-pf" type="number" min="4" max="200" step="1" value="28">
+                <button type="button" id="btnSizeMax" class="chip" title="Compute largest box without frame dropout">Fit</button>
+              </div>
+
+              <div class="slider-row">
+                <span class="sublabel">Smooth</span>
+                <input id="smooth" class="lg-range flex-1" type="range" min="0" max="9" step="1" value="1" aria-label="Temporal keyframe smoothing">
+                <span id="smoothv" class="val mono">1</span>
+              </div>
+
+              <div class="row-between mt-4">
+                <label class="tiny-toggle">
+                  <input type="checkbox" id="standOnFloor">
+                  <span>Stand upright on floor</span>
+                </label>
+                <div class="row-gap">
+                  <button type="button" id="btnGoRef" class="chip" title="Jump playhead to target reference frame">Reference frame</button>
+                  <button type="button" id="btnResetTune" class="chip">Reset</button>
+                </div>
+              </div>
+
+              <div class="divider"></div>
+
+              <div class="row-between">
+                <label class="tiny-toggle">
+                  <input type="checkbox" id="shadowOn">
+                  <span>Drop Shadow</span>
+                </label>
+                <div class="row-gap">
+                  <select id="shadowMode" class="lg-select sm" aria-label="Shadow projection mode">
+                    <option value="ground">Ground</option>
+                    <option value="simple">Simple</option>
+                  </select>
+                  <input id="shadowOp" class="lg-range shadow-rng" type="range" min="10" max="100" value="55" aria-label="Shadow opacity">
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <!-- Ignore Moving Objects -->
+          <details class="lg-surface panel-card compact" id="ignorePanel">
+            <summary class="card-title clickable">Exclude moving objects <span id="ignCount" class="badge-inline">0</span></summary>
+            <div class="tune-body mt-8">
+              <div class="row-gap">
+                <button type="button" id="btnIgnDraw" class="lg-btn-secondary flex-1">Draw Ignore Area</button>
+                <button type="button" id="btnIgnClear" class="chip">Clear</button>
+              </div>
+              <div class="row-between">
+                <select id="ignScope" class="lg-select sm" aria-label="Ignore scope">
+                  <option value="frame">Around current frame</option>
+                  <option value="clip">Whole clip</option>
+                </select>
+                <button type="button" id="btnResolve" class="chip accent" disabled>Re-solve Camera</button>
+              </div>
+            </div>
+          </details>
+
+          <!-- Advanced & Self-Test -->
+          <details class="lg-surface panel-card compact" id="advPanel">
+            <summary class="card-title clickable">Advanced settings &amp; diagnostics</summary>
+            <div class="tune-body mt-8">
+              <div class="row-between">
+                <span class="sublabel">Placement framing</span>
+                <select id="placeMode" class="lg-select sm" aria-label="Placement framing">
+                  <option value="box">Fit inside box</option>
+                  <option value="keep">Keep current pose</option>
+                </select>
+              </div>
+              <div class="row-between">
+                <span class="sublabel">Keyframe timebase</span>
+                <select id="timeBase" class="lg-select sm" aria-label="Keyframe timebase">
+                  <option value="source">Source sync</option>
+                  <option value="clip">Clip zero</option>
+                </select>
+              </div>
+              <label class="tiny-toggle">
+                <input type="checkbox" id="sizeFree">
+                <span>Allow Size up to 200%</span>
+              </label>
+              <label class="tiny-toggle">
+                <input type="checkbox" id="hideBehindCam">
+                <span>Auto-hide Opacity when behind camera</span>
+              </label>
+              <div class="row-gap">
+                <select id="rtQuality" class="lg-select sm flex-1" aria-label="Re-track quality">
+                  <option value="540">Re-track 540 px (Eco)</option>
+                  <option value="720">Re-track 720 px (Fast)</option>
+                  <option value="960" selected>Re-track 960 px (Balanced)</option>
+                  <option value="1280">Re-track 1280 px (High)</option>
+                </select>
+                <button type="button" id="btnRetrack" class="lg-btn-secondary">Re-track</button>
+              </div>
+              <div class="row-gap">
+                <button type="button" id="btnSelfTest" class="lg-btn-secondary flex-1">Run Self-Test</button>
+                <button type="button" id="btnCopy" class="lg-btn-secondary">Copy Log</button>
+              </div>
+              <div id="stReport" class="selftest-box" hidden></div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </main>
+
+    <!-- SCREEN 4: GUIDE & LOGS -->
+    <main id="screenGuide" class="screen">
+      <div class="row-between mb-8">
+        <h2 class="work-title">Guide &amp; Diagnostics</h2>
+        <button type="button" id="btnGuideBack" class="mini-btn">Done</button>
+      </div>
+      <section class="lg-surface panel-card guide-list">
+        <div class="guide-item">
+          <strong>1. Select &amp; Track Clip</strong>
+          <p>Select your background footage on the Premiere Pro timeline and click Track 3D Camera. Keep Balanced selected for most clips.</p>
+        </div>
+        <div class="guide-item">
+          <strong>2. Place &amp; Orient Target</strong>
+          <p>Click any surface in Auto Surface mode, or use Draw Box / Polygon / Points. Switch between Move (W), Rotate (E), and Free (R) 3D gizmos or scrub the numeric X / Y / Z inputs.</p>
+        </div>
+        <div class="guide-item">
+          <strong>3. Attach Graphics, Video, or Text</strong>
+          <p>Pick an overlapping layer above your footage track. Use 3D Plane for a surface that changes perspective. Use 2D Stick for a label that follows a point.</p>
+        </div>
+      </section>
+      <section class="lg-surface panel-card">
+        <span class="card-title">Shortcuts</span>
+        <div class="kbd-grid mt-8">
+          <div><kbd>W</kbd> Move gizmo</div>
+          <div><kbd>E</kbd> Rotate rings</div>
+          <div><kbd>R</kbd> Free plane drag</div>
+          <div><kbd>Left</kbd>/<kbd>Right</kbd> Step frames</div>
+          <div><kbd>Ctrl+Z</kbd> Undo attach</div>
+          <div><kbd>Esc</kbd> Cancel polygon</div>
+        </div>
+      </section>
+      <section class="lg-surface panel-card">
+        <div class="row-between mb-6">
+          <span class="card-title">Diagnostic Log</span>
+          <button type="button" id="btnCopyGuide" class="chip">Copy</button>
+        </div>
+        <pre id="diagLog" class="diag-log"></pre>
+      </section>
+    </main>
+
+    <!-- FIXED STATUSBAR -->
+    <footer id="statusbar" class="statusbar lg-bar">
+      <span id="sbText" class="sb-text">Ready</span>
+      <div hidden id="layoutSeg" class="layout-seg" role="group" aria-label="Panel layout">
+        <button type="button" class="lbtn active" data-lay="auto" title="Auto layout">Auto</button>
+        <button type="button" class="lbtn" data-lay="v" title="Vertical stack">Stack</button>
+        <button type="button" class="lbtn" data-lay="h" title="Wide 2-column">Split</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Spotlight Tour Overlay -->
+  <div id="tourOverlay" class="tour-overlay" hidden>
+    <div id="tourHighlight" class="tour-highlight"></div>
+    <div id="tourCard" class="lg-surface tour-card">
+      <div id="tourStep" class="tour-step"></div>
+      <h3 id="tourTitle"></h3>
+      <p id="tourBody"></p>
+      <div class="row-between mt-10">
+        <button type="button" id="tourSkip" class="btn-ghost-sm">Skip</button>
+        <div class="row-gap">
+          <button type="button" id="tourPrev" class="lg-btn-secondary">Back</button>
+          <button type="button" id="tourNext" class="lg-btn-primary sm">Next</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./engine/attach.js"></script>
+  <script src="./js/logic.js"></script>
+  <script src="./js/tour.js"></script>
+  <script src="./js/motion2d.js?v=2"></script>
+  <script src="./js/preferences.js"></script>
+  <script src="./js/update-check.js"></script>
+  <script src="./js/media-errors.js"></script>
+  <script src="./js/tracker2d.js?v=16"></script>
+  <script src="./js/panel.js?v=6"></script>
+  <script src="./js/pickers.js?v=2"></script>
+</body>
+</html>

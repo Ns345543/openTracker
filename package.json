@@ -1,0 +1,9 @@
+{
+  "name": "opentracker-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "description": "openTracker - tracking tools for Adobe Premiere Pro",
+  "scripts": {
+    "test": "node tests/run_tests.js"
+  }
+}
