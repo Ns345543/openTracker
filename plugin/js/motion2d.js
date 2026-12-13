@@ -40,7 +40,7 @@
     return {a:model.angle,s:model.size,x:x-u*model.co+v*model.si,y:y-u*model.si-v*model.co,n};
   }
   // Normalized correlation with a coarse search followed by pixel and subpixel refinement.
-  function match(prev,next,w,h,p,r,velocity,quality){
+  function match(prev,next,w,h,p,r,target,quality,range){
     const x=Math.round(p[0]),y=Math.round(p[1]);
     r=Math.min(r,x,y,w-x-1,h-y-1);
     if(r<4)return null;
@@ -58,56 +58,148 @@
       for(let k=0;k<n;k++){const t=next[base+offsets[k]];sum+=t;sq+=t*t;dot+=values[k]*t;}
       return dot/Math.sqrt(Math.max(1,energy*(sq-sum*sum/n)));
     }
-    const cx=x+Math.round(velocity[0]),cy=y+Math.round(velocity[1]);
-    let bx=x,by=y,high=score(x,y);
+    const cx=Math.round(target[0]+x-p[0]),cy=Math.round(target[1]+y-p[1]);
+    let bx=cx,by=cy,high=score(cx,cy);
     function search(a,b,rad,stride){
       for(let j=b-rad;j<=b+rad;j+=stride)for(let i=a-rad;i<=a+rad;i+=stride){
         const s=score(i,j);
         if(s>high){high=s;bx=i;by=j;}
       }
     }
-    search(cx,cy,3,1);
-    if(high<.93){
-      if(quality==='accurate')search(cx,cy,36,1);
-      else search(cx,cy,quality==='fast'?10:20,2);
+    search(cx,cy,Math.min(3,range),1);
+    if(range>3&&high<.93){
+      // Scan odd displacements too. A two-pixel stride misses fine, fast-moving details.
+      const stride=Math.floor(n/48);
+      if(stride<2)search(cx,cy,range,1);
+      else{
+        // Screen wide searches with sparse normalized correlation.
+        let count=0,total=0,power=0;
+        for(let k=0;k<n;k+=stride){count++;total+=values[k];power+=values[k]*values[k];}
+        power-=total*total/count;
+        for(let j=Math.max(r,cy-range);j<=Math.min(h-r-1,cy+range);j++){
+          for(let i=Math.max(r,cx-range);i<=Math.min(w-r-1,cx+range);i++){
+            const base=j*w+i;
+            let sum=0,sq=0,dot=0;
+            for(let k=0;k<n;k+=stride){
+              const t=next[base+offsets[k]];
+              sum+=t;sq+=t*t;dot+=values[k]*t;
+            }
+            if(power>count*6&&dot-total*sum/count<.38*Math.sqrt(power*Math.max(0,sq-sum*sum/count)))continue;
+            const candidate=score(i,j);
+            if(candidate>high){high=candidate;bx=i;by=j;}
+          }
+        }
+      }
     }
-    search(bx,by,2,1);
-    if(high<.5)return null;
+    if(high<.62)return null;
     function sub(l,r){return clamp((l-r)/(2*(l+r-2*high)||1),-.5,.5);}
     return {p:[p[0]+bx-x+sub(score(bx-1,by),score(bx+1,by)),p[1]+by-y+sub(score(bx,by-1),score(bx,by+1))],score:high};
   }
-  function advance(prev,next,w,h,last,mode,quality,channels){
-    const vel=last.vel||[0,0], center=last.searchCenter||last.p;
-    let p=center,a=last.a,s=last.s,c=last.c,weak=false;
-    if(mode==='corner'){
-      c=c.map((q,i)=>{
-        const t=match(prev,next,w,h,q,12,vel,quality);
-        if(!t||t.score<.72)weak=true;
-        return t?t.p:q;
-      });
+  const add=(p,q)=>[p[0]+q[0],p[1]+q[1]];
+  const delta=(p,q)=>[p[0]-q[0],p[1]-q[1]];
+  const distance=(p,q)=>Math.hypot(...delta(p,q));
+  function validQuad(before,after){
+    function turn(c,i){
+      const u=delta(c[(i+1)%4],c[i]),v=delta(c[(i+2)%4],c[i]);
+      return u[0]*v[1]-u[1]*v[0];
+    }
+    return after.every((q,i)=>{
+      const ratio=turn(after,i)/turn(before,i);
+      return ratio>.35&&ratio<2.8;
+    });
+  }
+  // A pass owns only the first and most recent reliable frame, never the full clip.
+  function advance(prev,next,w,h,last,mode,quality,channels,pass={}){
+    const center=last.searchCenter||last.p,vel=last.vel||[0,0];
+    if(!pass.origin){
+      pass.origin=pass.good={image:prev,center,c:last.c,a:last.a,s:last.s};
+      pass.gap=0;
+    }
+    const gap=pass.gap, travel=gap<4?vel:[0,0];
+    const predicted=add(center,travel);
+    const radius=quality==='accurate'?36:quality==='fast'?10:20;
+    const reach=radius+Math.min(gap,3)*Math.ceil(radius/2);
+    function locate(source,from,to,r,range){
+      const t=match(source.image,next,w,h,from,r,to,quality,range);
+      if(!t||t.score<(gap ? .76 : .64))return null;
+      // Reject a candidate that leads back to a different detail.
+      const back=match(next,source.image,w,h,t.p,r,from,quality,3);
+      return back&&distance(back.p,from)<1.5?t:null;
+    }
+    function anchored(from,original,to,r){
+      const hit=locate(pass.good,from,to,r,reach);
+      const local=hit&&hit.score>=.68?hit:null;
+      if(pass.good===pass.origin)return local;
+      const fixed=locate(pass.origin,original,local?local.p:to,r,local?3:reach);
+      if(fixed&&fixed.score>=.78&&(!local||fixed.score>=local.score-.13))return fixed;
+      return local;
+    }
+    let p=predicted,a=last.a,s=last.s,c=last.c,weak=false,accepted=false;
+    if(!next.some(value=>value!==next[0])){
+      if(mode==='corner')c=c.map(q=>add(q,travel));
+    }else if(mode==='corner'){
+      const expected=c.map((q,i)=>add(q,gap<4&&pass.speeds?pass.speeds[i]:travel));
+      const hits=expected.map((q,i)=>anchored(pass.good.c[i],pass.origin.c[i],q,12));
+      const found=hits.filter(Boolean);
+      if(found.length>=3){
+        // Estimate one obscured corner from the residual motion of its neighbours.
+        const correction=[0,1].map(k=>hits.reduce((v,t,i)=>v+(t?t.p[k]-expected[i][k]:0),0)/found.length);
+        const quad=hits.map((t,i)=>t?t.p:add(expected[i],correction));
+        if(validQuad(c,quad)){
+          pass.speeds=quad.map((q,i)=>delta(q,c[i]));
+          c=quad;accepted=true;
+          weak=found.length<4||found.some(t=>t.score<.75);
+        }
+      }
+      if(!accepted)c=c.map(q=>add(q,travel));
       p=[0,1].map(i=>c.reduce((sum,q)=>sum+q[i],0)/4);
     }else{
-      let m=null;
+      const r=Math.round(last.r*s);
+      // Prefer the selected detail over a stationary border around it.
+      const inner=Math.max(6,Math.round(r*.65));
+      let t=anchored(pass.good.center,pass.origin.center,predicted,inner);
+      if(inner<r&&(!t||t.score<.8)){
+        const full=anchored(pass.good.center,pass.origin.center,predicted,r);
+        if(full&&(!t||full.score>t.score+.08))t=full;
+      }
+      if(t){p=t.p;accepted=true;weak=t.score<.75;}
       if(mode==='similarity'){
-        const pairs=[],spacing=Math.max(6,last.r*s*.65);
-        for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
-          const q=[center[0]+i*spacing,center[1]+j*spacing];
-          const t=match(prev,next,w,h,q,clamp(Math.round(spacing*.65),5,14),vel,quality);
-          if(t&&t.score>.64)pairs.push([[i*spacing,j*spacing],t.p]);
+        // Fit the selected channels using patches inside the rotated target.
+        function estimate(src,at,angle,size,range){
+          const pairs=[],spacing=last.r*.56;
+          const patch=clamp(Math.round(last.r*src.s*.35),4,14);
+          for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+            const grid=[i*spacing,j*spacing];
+            const from=add(src.center,transform(grid,src.a,src.s));
+            const offset=transform(grid,angle,size);
+            const hit=locate(src,from,add(at,offset),patch,range);
+            if(hit&&hit.score>=.7)pairs.push([offset,hit.p]);
+          }
+          const m=fit(pairs,channels);
+          if(!m||m.n<Math.max(4,pairs.length*.55)||Math.abs(m.a)>.55)return null;
+          return {p:[m.x,m.y],a:angle+m.a,s:size*m.s,n:m.n};
         }
-        // Position locates the detail between frames, including during rotation-only or scale-only analysis.
-        m=fit(pairs,channels);
+        let model=estimate(pass.good,p,a,s,t?Math.min(radius,Math.ceil(r*.3)+3):reach);
+        if(model&&pass.good!==pass.origin){
+          const fixed=estimate(pass.origin,model.p,model.a,model.s,3);
+          if(fixed&&fixed.n>=6&&distance(fixed.p,model.p)<3)model=fixed;
+        }
+        if(model&&model.s>.05&&model.s<20){
+          p=model.p;a=model.a;s=model.s;weak=model.n<5;accepted=true;
+        }else weak=true;
       }
-      if(m){p=[m.x,m.y];a+=m.a;s*=m.s;weak=m.n<5;}
-      else{
-        const t=match(prev,next,w,h,center,Math.round(last.r),vel,quality);
-        if(t)p=t.p;
-        weak=!t||t.score<.72||mode==='similarity';
-      }
+    }
+    if(accepted){
+      if(!weak)pass.good={image:next,center:p,c,a,s};
+      pass.gap=0;
+    }else{
+      pass.gap++;
+      weak=true;
+      p=[clamp(p[0],0,w-1),clamp(p[1],0,h-1)];
     }
     const keepPosition=mode==='corner'||!channels||channels.position;
     return {p:keepPosition?p:last.p,a,s,c,r:last.r,weak,
-      searchCenter:p,vel:p.map((x,i)=>x-center[i])};
+      searchCenter:p,vel:accepted?delta(p,center):travel};
   }
   function smooth(samples,ref){
     return samples.map((f,i)=>{

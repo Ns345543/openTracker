@@ -518,6 +518,30 @@ test('Tracker 2D: moving texture, four corners, low contrast', () => {
   a.fill(20);
   assert(motion2.advance(a,a,w,h,initial,'point').weak);
 });
+test('Tracker 2D: recover after blank frames without learning the obstruction',()=>{
+  const w=220,h=120;
+  for(const mode of ['point','similarity','corner']){
+    const pass={};
+    let last={p:[60,60],a:0,s:1,r:23,c:[[45,45],[75,45],[75,75],[45,75]]},prev;
+    for(let i=0;i<13;i++){
+      const next=new Uint8Array(w*h),x=60+7*i,y=60+i;
+      const hidden=i>=4&&i<=6;
+      if(!hidden){
+        let seed=9;
+        for(let j=-35;j<=35;j++)for(let k=-35;k<=35;k++){
+          seed=(Math.imul(1664525,seed)+1013904223)>>>0;
+          next[(y+j)*w+x+k]=seed>>>24;
+        }
+      }
+      if(i){
+        last=motion2.advance(prev,next,w,h,last,mode,'balanced',undefined,pass);
+        assert.equal(last.weak,hidden,mode+' confidence at '+i);
+        assert(Math.hypot(last.p[0]-x,last.p[1]-y)<.5,mode+' drift at '+i);
+      }
+      prev=next;
+    }
+  }
+});
 test('Tracker 2D: rotation and scale consensus rejects outliers',()=>{
   const samples=[[-12,4],[10,-4],[13,19],[-15,20]].map(([x,y])=>[[x,y],[40+1.1*x-.2*y,30+.2*x+1.1*y]]);
   samples.push([[4,3],[108,42]]);

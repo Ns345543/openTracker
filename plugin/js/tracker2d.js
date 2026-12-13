@@ -414,11 +414,12 @@
     message('Tracking from frame '+(ref+1)+'…');
     try{
       for(const dir of [1,-1]){
+        const pass={};
         let prev=base,last=list[ref];
         for(let i=ref+dir;i>=0&&i<count;i+=dir){
           const img=await image(i);check();
           const next=gray(img);
-          last=list[i]=window.Motion2D.advance(prev,next,cv.width,cv.height,last,mode,$('quality2').value,channels);
+          last=list[i]=window.Motion2D.advance(prev,next,cv.width,cv.height,last,mode,$('quality2').value,channels,pass);
           prev=next;progress(++done,count);
           if(done%3===0){picture=img;frame=i;shape=last;draw();}
         }
