@@ -1,9 +1,10 @@
-param([Parameter(Mandatory=$true)][string]$Archive, [Parameter(Mandatory=$true)][string]$ExpectedHash)
+param([Parameter(Mandatory=$true)][string]$Archive, [Parameter(Mandatory=$true)][string]$ExpectedHash, [string]$ExpectedVersion)
 $ErrorActionPreference = 'Stop'
 $extensions = Join-Path $env:APPDATA 'Adobe\CEP\extensions'
 $destination = Join-Path $extensions 'openTracker'
-$staging = Join-Path $extensions ('openTracker-update-' + [guid]::NewGuid().ToString('N'))
-$backup = Join-Path $extensions ('openTracker-backup-' + [guid]::NewGuid().ToString('N'))
+$storage = Join-Path $env:APPDATA 'Adobe\CEP\openTracker-updates'
+$staging = Join-Path $storage ('stage-' + [guid]::NewGuid().ToString('N'))
+$backup = Join-Path $storage ('backup-' + [guid]::NewGuid().ToString('N'))
 try {
   if ($ExpectedHash -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid hash' }
   if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $ExpectedHash) { throw 'Hash mismatch' }
@@ -19,11 +20,23 @@ try {
   } finally { $zip.Dispose() }
   [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $staging)
   if (-not (Test-Path -LiteralPath (Join-Path $staging 'CSXS\manifest.xml'))) { throw 'Invalid package' }
-  while (Get-Process -Name 'Adobe Premiere Pro' -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 3 }
-  Move-Item -LiteralPath $destination -Destination $backup
-  try { Move-Item -LiteralPath $staging -Destination $destination }
-  catch { Move-Item -LiteralPath $backup -Destination $destination; throw }
+  if ($ExpectedVersion) {
+    $manifest = [xml](Get-Content -Raw -LiteralPath (Join-Path $staging 'CSXS\manifest.xml'))
+    if ($manifest.ExtensionManifest.ExtensionBundleId -ne 'com.opentracker.ppro' -or
+        $manifest.ExtensionManifest.ExtensionBundleVersion -ne $ExpectedVersion) { throw 'Wrong extension or release version' }
+    foreach ($file in 'index.html','js\panel.js','bin\win\node.exe','bin\win\ffmpeg.exe') {
+      if (!(Test-Path -LiteralPath (Join-Path $staging $file) -PathType Leaf)) { throw "Missing $file" }
+    }
+    $installed = [xml](Get-Content -Raw -LiteralPath (Join-Path $destination 'CSXS\manifest.xml'))
+    if ([version]$installed.ExtensionManifest.ExtensionBundleVersion -ge [version]$ExpectedVersion) { throw 'Already installed or newer' }
+  }
+  # Swap on the same volume before acknowledging success to the panel.
+  [IO.Directory]::Move($destination, $backup)
+  try { [IO.Directory]::Move($staging, $destination) }
+  catch { [IO.Directory]::Move($backup, $destination); throw }
+  Write-Output "Backup saved in $backup"
 } catch {
   $log = Join-Path $env:TEMP 'openTracker-update-error.log'
   $_.Exception.Message | Out-File -LiteralPath $log -Encoding utf8
+  throw
 }

@@ -26,7 +26,17 @@ Tracking runs locally. Your footage stays on your computer. The panel connects t
 3. Launch Premiere Pro and open **Window → Extensions → openTracker 3D**.
 4. Select a video clip in the timeline. If the preview stays empty, click **Load Clip**.
 
-> **Updating an existing installation?** When the panel offers **Download update**, let the download finish, then close Premiere Pro. The updater replaces the extension after Premiere exits. Linked development installs use the source checkout instead.
+### Updating openTracker
+
+Starting with **1.1.1**, click the **openTracker** name to check for updates. If you dismiss the popup, the panel checks again when it reopens.
+
+1. Choose **Download update**. The progress bar shows the download percentage.
+2. Wait for the **installed** message. If installation fails, choose **Retry installation** to reuse the downloaded package.
+3. Restart Premiere Pro to load the new version.
+
+Automatic installation works in the regular Windows user folder `%APPDATA%\Adobe\CEP\extensions\openTracker`. For a system installation or a linked checkout, the panel opens the download folder for manual installation.
+
+> **Still seeing the same update on an older build?** [Download the latest ZXP](https://github.com/Ns345543/openTracker/releases/latest/download/openTracker-win.zxp) and install it manually once. Earlier releases use the previous updater.
 
 ## Your first shot
 

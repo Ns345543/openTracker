@@ -8,27 +8,33 @@
   <link rel="stylesheet" href="./css/responsive.css">
   <link rel="stylesheet" href="./css/tracker2d.css?v=5">
   <link rel="stylesheet" href="./css/pickers.css">
-  <link rel="stylesheet" href="./css/monochrome.css?v=3">
+  <link rel="stylesheet" href="./css/monochrome.css?v=5">
   <link rel="stylesheet" href="./css/motion.css?v=4">
 </head>
 <body data-theme="dark" data-power="css">
   <div id="app">
     <!-- HEADER -->
     <header class="topbar lg-bar">
-      <div class="brand">
+      <button type="button" class="brand" title="Check for updates">
         <img src="./icons/mark.svg" alt="" class="brand-icon" width="20" height="20">
         <span class="brand-name">openTracker</span>
-      </div>
+      </button>
       <div id="modes" class="lg-cluster" role="group" aria-label="Tracking tool">
         <button class="seg active" id="mode3" aria-pressed="true">Track 3D</button>
         <button class="seg" id="mode2" aria-pressed="false">Tracker 2D</button>
       </div>
     </header>
-    <div id="updateNotice" class="update-notice" role="status" hidden>
-      <span id="updateText"></span>
+    <aside id="updateNotice" class="update-notice" role="dialog" aria-label="openTracker update" hidden>
+      <div class="update-row">
+        <span id="updateText" role="status"></span>
+        <button id="updateDismiss" type="button" aria-label="Close update popup" title="Close">×</button>
+      </div>
+      <div id="updateMeter" hidden>
+        <progress id="updateProgress" aria-label="Download progress" value="0" max="100"></progress>
+        <span id="updatePercent">0%</span>
+      </div>
       <button id="updateDownload" type="button">Download update</button>
-      <button id="updateDismiss" type="button" aria-label="Dismiss update notice">×</button>
-    </div>
+    </aside>
     <main id="screen2" class="screen">
       <div class="tracker-scroll2">
       <div class="two-grid">
@@ -530,7 +536,7 @@
   <script src="./js/motion2d.js?v=2"></script>
   <script src="./js/preferences.js"></script>
   <script src="./js/media-errors.js?v=4"></script>
-  <script src="./js/update-check.js?v=2"></script>
+  <script src="./js/update-check.js?v=5"></script>
   <script src="./js/tracker2d.js?v=19"></script>
   <script src="./js/panel.js?v=9"></script>
   <script src="./js/pickers.js?v=2"></script>
