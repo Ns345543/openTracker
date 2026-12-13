@@ -8,6 +8,8 @@ node_modules/
 Reverse enginnering/
 *.png
 !plugin/icons/*.png
+!docs/track-3d.png
+!docs/tracker-2d.png
 
 # Local operating-system and editor files
 .DS_Store

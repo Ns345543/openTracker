@@ -22,9 +22,31 @@
 
 .ot-options[data-side="above"] { --menu-entry-offset: 3px; }
 .ot-options { animation: ot-menu-in var(--ot-motion-entry) var(--ot-motion-ease); }
-#message2:not([hidden]), .note.done, .note.bad:not([hidden]) {
+#errorToast:not([hidden]) {
+  position: fixed;
+  z-index: 120;
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  max-width: 380px;
+  margin: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #27191b;
+  border: 1px solid #754044;
+  border-radius: 9px;
+  box-shadow: 0 4px 16px #0008;
+  color: #ffd3ce;
+  font: 500 12px/1.4 var(--font-sans);
   animation: ot-status-in var(--ot-motion-entry) var(--ot-motion-ease);
 }
+#errorText { flex: 1; min-width: 0; max-height: 25vh; overflow: auto; overflow-wrap: anywhere; user-select: text; }
+#copyError { cursor: pointer; padding: 4px 8px; border-radius: 6px; border: 1px solid #92666a; color: white; background: #422b2f; font-size: 11px; min-height: 24px; }
+#copyError:hover { background: #603e43; }
+#closeError { cursor:pointer; flex:none; width:24px; height:24px; border:0; border-radius:6px; background:transparent; color:inherit; font:18px/1 var(--font-sans); }
+#closeError:hover { background:#603e43; }
 .ot-options [role="option"] { transition: background-color 100ms var(--ot-motion-ease); }
 .ot-picker::after { transition: transform var(--ot-motion-press) var(--ot-motion-ease); }
 #app button:not(:disabled) {

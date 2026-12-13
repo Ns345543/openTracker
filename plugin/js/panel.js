@@ -42,17 +42,14 @@
   }
 
   const logs = [];
+  let tracker2Panel = null;
+  let last3DScreen = 'screenIdle';
   function log(msg) {
     const line = `[${new Date().toISOString().slice(11, 19)}] ${msg}`;
     logs.push(line);
     if (logs.length > 400) logs.shift();
     const pre = $('diagLog');
     if (pre) pre.textContent = logs.join('\n');
-  }
-
-  function setStatus(txt) {
-    const sb = $('sbText');
-    if (sb) sb.textContent = txt;
   }
 
   function appDataCacheRoot() {
@@ -133,7 +130,6 @@
   const state = {
     screen: 'screenIdle',
     prevScreen: 'screenIdle',
-    layout: 'auto',
     gizmo: 'move',
     hostOk: false,
     sel: null,
@@ -186,19 +182,19 @@
   function applyLayoutClass() {
     const grid = $('placeGrid');
     if (!grid) return;
-    const canSplit = window.innerWidth >= 640;
-    const isWide = canSplit && state.layout !== 'v';
-    const split = document.querySelector('[data-lay="h"]');
-    split.disabled = !canSplit;
-    $('layoutSeg').hidden = !canSplit || state.screen !== 'screenPlace';
-    split.title = canSplit ? 'Show controls beside the preview' : 'Widen the panel to 640 px for split view';
-    grid.classList.toggle('wide', isWide);
+    grid.classList.toggle('wide', window.innerWidth >= 640);
   }
 
   function showScreen(id) {
     ['screenIdle', 'screenWork', 'screenPlace', 'screenGuide', 'screen2'].forEach((s) => {
       const el = $(s);
-      if (el) el.classList.toggle('active', s === id);
+      if (el) {
+        const active = s === id;
+        el.classList.toggle('active', active);
+        // Keep the view switch explicit in CEP's embedded Chromium, where
+        // stale flex/layout state can otherwise leave a newly active screen hidden.
+        el.style.display = active ? 'flex' : 'none';
+      }
     });
     if (id !== 'screenGuide') state.prevScreen = id;
     state.screen = id;
@@ -209,22 +205,32 @@
       $(name).classList.toggle('active', selected);
       $(name).setAttribute('aria-pressed', String(selected));
     }
-    $('layoutSeg').hidden = id !== 'screenPlace' || window.innerWidth < 640;
-    if (id === 'screenIdle') setStatus(state.sel ? `Ready · ${state.sel.name}` : 'Select a timeline clip');
-    else if (id === 'screenWork') setStatus('Analyzing footage locally…');
-    else if (id === 'screenGuide') setStatus('Guide & Shortcuts');
-    else if (id === 'screen2') setStatus('Tracker 2D');
-    else updatePlaceStatus();
     applyLayoutClass();
   }
 
-  function updatePlaceStatus() {
-    if (!state.solve) return;
-    const pts = state.solve.points ? state.solve.points.length : 0;
-    const rms = state.solve.stats && state.solve.stats.rms != null ? state.solve.stats.rms.toFixed(2) : '0.00';
-    const nodal = state.solve.nodal ? ' · Nodal' : '';
-    setStatus(`${pts} pts · ${rms}px RMS${nodal} · f=${Math.round(state.solve.f)}px`);
-  }
+  // Bind mode tabs before the heavier panel boot sequence. If Premiere/CEP
+  // reports a host or selection error during startup, the UI tabs must remain usable.
+  document.addEventListener('click', (event) => {
+    const button = event.target && event.target.closest ? event.target.closest('#mode2, #mode3') : null;
+    if (!button) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const prefs = window.otPreferences;
+    if (button.id === 'mode2') {
+      if (state.screen !== 'screen2') last3DScreen = state.screen;
+      showScreen('screen2');
+      if (prefs) prefs.set('trackerMode', '2d');
+      if (tracker2Panel) {
+        try { tracker2Panel.pollSelection(); }
+        catch (error) { log(`Tracker 2D selection check failed: ${error.message}`); }
+      }
+      return;
+    }
+    if (state.screen === 'screen2' && tracker2Panel && tracker2Panel.busy()) return;
+    showScreen(last3DScreen);
+    if (last3DScreen === 'screenPlace') schedulePreviewDraw();
+    if (prefs) prefs.set('trackerMode', '3d');
+  }, true);
 
   function pruneOldCache(cacheRoot) {
     if (!fs || !path || !cacheRoot || !fs.existsSync(cacheRoot)) return;
@@ -307,6 +313,12 @@
     $('frameRange').value = state.requestedFrame;
     $('frameReadout').textContent = `${state.requestedFrame + 1} / ${state.solve.frames}`;
     schedulePreviewDraw();
+    // Decode a small neighborhood around the playhead before it is requested.
+    // Limit work to adjacent frames so long sequences do not flood the decoder.
+    for (let offset = 1; offset <= 3; offset++) {
+      if (state.requestedFrame + offset < state.solve.frames) loadPreviewImage(state.requestedFrame + offset);
+      if (state.requestedFrame - offset >= 0) loadPreviewImage(state.requestedFrame - offset);
+    }
   }
 
   function drawLivePreview(frameNum, pts) {
@@ -478,6 +490,17 @@
       });
     }
 
+    if (!tgt && selState.method === 'poly') {
+      slot.selState = null;
+      slot.target = null;
+      slot.rawTrack = null;
+      slot.track = null;
+      window.otMediaErrors.show('No trackable points inside the outline. Try a larger area with more detail.');
+      updateButtons();
+      drawCanvas();
+      return;
+    }
+
     slot.target = tgt;
     rebuildTrack(pushUndo, true);
     if (selState.method === 'auto' && tgt && tgt.kind !== 'plane' && !selState.z && !selState.zTried) {
@@ -625,7 +648,7 @@
         return;
       }
     }
-    canvas.style.cursor = state.ignMode || state.method === 'draw' ? 'crosshair' : 'default';
+    canvas.style.cursor = state.ignMode || state.method === 'poly' ? 'crosshair' : 'default';
   }
 
   function surfaceHintDefault() {
@@ -707,12 +730,27 @@
   }
 
   function drawCanvas() {
+    // Restoring gizmo and surface preferences can request a redraw before a solve.
+    if (!state.solve || state.screen !== 'screenPlace') return;
     const canvas = $('view');
     if (!canvas) return;
-    const img = loadPreviewImage(state.requestedFrame);
-    if (!img || !img.complete || !img.naturalWidth) return;
+    let renderFrame = state.requestedFrame;
+    let img = loadPreviewImage(renderFrame);
+    if (!img || !img.complete || !img.naturalWidth) {
+      // During rapid scrubbing, render the closest decoded neighbor instead of
+      // clearing the canvas or waiting on every intermediate JPEG decode.
+      img = null;
+      for (let delta = 1; delta <= 3 && !img; delta++) {
+        for (const candidate of [state.requestedFrame - delta, state.requestedFrame + delta]) {
+          if (candidate < 0 || candidate >= state.solve.frames) continue;
+          const ready = loadPreviewImage(candidate);
+          if (ready && ready.complete && ready.naturalWidth) { img = ready; renderFrame = candidate; break; }
+        }
+      }
+      if (!img) return;
+    }
     // Keep the last rendered frame and its overlays visible until the new frame decodes.
-    state.curFrame = state.requestedFrame;
+    state.curFrame = renderFrame;
     const ctx = canvas.getContext('2d');
     const W = canvas.width;
     const H = canvas.height;
@@ -779,7 +817,7 @@
         ctx.stroke();
       });
 
-      // Active polygon / marquee box drawing
+      // Active lasso surface / ignore-area drawing
       if (state.poly && state.poly.length > 0) {
         ctx.strokeStyle = state.ignMode ? '#fb7185' : '#fbbf24';
         ctx.fillStyle = state.ignMode ? 'rgba(251, 113, 133, 0.16)' : 'rgba(251, 191, 36, 0.14)';
@@ -1039,17 +1077,28 @@
     updateButtons();
   }
 
-  async function runAnalyze(forceRetrack = false) {
+  function analysisStartFailed(error) {
+    state.busy = false;
+    state.child = null;
+    state.retrack = null;
+    showScreen('screenIdle');
+    updateButtons();
+    log('Could not start 3D analysis: ' + error.message);
+    window.otMediaErrors.show('Could not start the 3D engine. Check the installation and available disk space, then retry.');
+  }
+
+  function runAnalyze(forceRetrack = false) {
+    return startAnalysis(forceRetrack).catch(analysisStartFailed);
+  }
+
+  async function startAnalysis(forceRetrack) {
     if (!state.sel || state.busy) return;
     const clip = state.sel;
     const issue = window.otMediaErrors.sourceIssue(clip);
     if (issue) {
-      const err = $('idleErr');
-      err.textContent = issue;
-      err.hidden = false;
+      window.otMediaErrors.show(issue);
       return;
     }
-    $('idleErr').hidden = true;
 
     const quality = parseInt($('quality').value, 10) || 960;
     const lens = $('lensSearch').checked;
@@ -1104,6 +1153,9 @@
       cwd: path.join(extRoot(), 'engine'),
     });
     state.child = child;
+    child.once('error', (error) => {
+      if (state.child === child) analysisStartFailed(error);
+    });
 
     let buf = '';
     let lastJson = null;
@@ -1123,6 +1175,10 @@
               drawLivePreview(msg.frame, msg.pts);
             }
             if (msg.stage === 'solve') $('wTitle').textContent = 'Solving 3D camera';
+            if (msg.stage === 'lens') {
+              $('wTitle').textContent = msg.msg || 'Optimizing camera solve';
+              $('wFrames').textContent = 'Comparing camera solutions';
+            }
             if (msg.pct != null) {
               setAnalysisProgress(Math.max(2, msg.pct));
               $('wPct').textContent = `${msg.pct}%`;
@@ -1145,13 +1201,13 @@
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
 
     child.on('close', (code) => {
+      if (state.child !== child) return;
       state.busy = false;
       state.child = null;
       if (code !== 0 && (!lastJson || !lastJson.ok)) {
         showScreen('screenIdle');
         const details = (lastJson && lastJson.error) || stderr.trim();
-        $('idleErr').textContent = window.otMediaErrors.brief(details, 'Could not analyze the video. Try another clip.');
-        $('idleErr').hidden = false;
+        window.otMediaErrors.show(window.otMediaErrors.brief(details, 'Could not analyze the video. Try another clip.'));
         log(`Analyze failed: ${details || code}`);
         updateButtons();
         return;
@@ -1166,9 +1222,8 @@
         }
       } catch (e) {
         showScreen('screenIdle');
-        $('idleErr').textContent = window.otMediaErrors.brief(e.message, 'Could not load the 3D tracking result.');
+        window.otMediaErrors.show(window.otMediaErrors.brief(e.message, 'Could not load the 3D tracking result.'));
         log(`Could not load tracking result: ${e.message}`);
-        $('idleErr').hidden = false;
       }
     });
   }
@@ -1318,9 +1373,6 @@
     if (!slot.track || !state.layer || state.busy || !OtLogic) return;
     state.busy = true;
     updateButtons();
-    const msgEl = $('attachMsg');
-    msgEl.className = 'note';
-    msgEl.textContent = 'Checking layer state…';
 
     try {
       const layer = state.layer;
@@ -1329,7 +1381,6 @@
       // Neutralize earlier attach keys before re-measuring or computing keyframes
       const tState = await evalHost(`OT_tetherState(${layer.track}, ${layer.clip})`, 10000).catch(() => null);
       if (tState && tState.ok && tState.dirty) {
-        msgEl.textContent = 'Resetting prior attach keys…';
         state.snapN += 1;
         const preSnap = path.join(state.workDir, `presnap-${state.snapN}.json`);
         await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(preSnap)})`, 20000).catch(() => {});
@@ -1372,7 +1423,6 @@
 
       let content = null;
       if (kind === 'text' || (info.cropv && info.cropv.some((v) => v > 0))) {
-        msgEl.textContent = 'Measuring visible layer bounds…';
         content = await measureLayerContent(layer);
       }
 
@@ -1454,7 +1504,6 @@
         })
       );
 
-      msgEl.textContent = `Writing ${keys.length} keyframes to Premiere Pro…`;
       const applyFn = mode === 'plane' ? 'OT_applyPlane' : 'OT_applyPoint';
       const applyRes = await evalHost(`${applyFn}(${JSON.stringify(payloadPath)})`, 120000);
       if (!applyRes || !applyRes.ok) throw new Error((applyRes && applyRes.error) || 'Failed applying keyframes.');
@@ -1486,12 +1535,9 @@
 
       slot.attached = layer.name;
       renderTargetsBar();
-      msgEl.className = 'note done';
-      msgEl.textContent = 'Attached ' + layer.name + ' · ' + keys.length + ' keyframes';
       if (noteExtra) log(`Attach note:${noteExtra}`);
     } catch (e) {
-      msgEl.className = 'note bad';
-      msgEl.textContent = e.message;
+      window.otMediaErrors.show(e.message);
       log(`Attach error: ${e.message}`);
     }
     state.busy = false;
@@ -1516,11 +1562,8 @@
         state.redo.push(item);
         activeSlot().attached = null;
         renderTargetsBar();
-        $('attachMsg').className = 'note ok';
-        $('attachMsg').textContent = `Restored pre-attach state for ${item.name}.`;
       } catch (e) {
-        $('attachMsg').className = 'note bad';
-        $('attachMsg').textContent = `Undo failed: ${e.message}`;
+        window.otMediaErrors.show(`Undo failed: ${e.message}`);
       }
       state.busy = false;
       updateButtons();
@@ -1543,11 +1586,8 @@
         state.undo.push(item);
         activeSlot().attached = item.name;
         renderTargetsBar();
-        $('attachMsg').className = 'note ok';
-        $('attachMsg').textContent = `Re-applied attach for ${item.name}.`;
       } catch (e) {
-        $('attachMsg').className = 'note bad';
-        $('attachMsg').textContent = `Redo failed: ${e.message}`;
+        window.otMediaErrors.show(`Redo failed: ${e.message}`);
       }
       state.busy = false;
       updateButtons();
@@ -1597,6 +1637,7 @@
       });
     });
     ch.on('close', (code) => {
+      if (state.child !== ch) return;
       state.busy = false;
       state.resolving = false;
       state.child = null;
@@ -1688,16 +1729,6 @@
     compact.addListener(fitQuality);
     window.addEventListener('resize', applyLayoutClass);
 
-    document.querySelectorAll('#layoutSeg .lbtn').forEach((btn) => {
-      btn.onclick = () => {
-        document.querySelectorAll('#layoutSeg .lbtn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        state.layout = btn.dataset.lay;
-        window.otPreferences.set('layoutSeg', state.layout);
-        applyLayoutClass();
-      };
-    });
-
     document.querySelectorAll('#qPills .seg').forEach((btn) => {
       btn.onclick = () => {
         document.querySelectorAll('#qPills .seg').forEach((b) => b.classList.remove('active'));
@@ -1726,8 +1757,7 @@
         window.otPreferences.set('methodPills', state.method);
         $('methodHint').textContent = {
           auto: 'Click a flat surface in the preview.',
-          draw: 'Drag across the preview to draw a box.',
-          poly: 'Click at least three corners, then click the first to close.',
+          poly: 'Hold the left mouse button and trace around the surface. Release to finish.',
           points: 'Click tracking points on the same surface.'
         }[state.method];
         state.poly = null;
@@ -1772,8 +1802,12 @@
     if ($('btnReanalyse')) $('btnReanalyse').onclick = () => runAnalyze(true);
     $('btnCancel').onclick = () => {
       if (state.child) { try { state.child.kill(); } catch (_) {} }
+      state.child = null;
+      state.retrack = null;
       state.busy = false;
       showScreen(state.resolving ? 'screenPlace' : 'screenIdle');
+      state.resolving = false;
+      updateButtons();
     };
     $('btnBackIdle').onclick = () => {
       state.skipAutoCacheKey = state.bg ? `${state.bg.mediaPath}|${state.bg.inSec}|${state.bg.durSec}` : null;
@@ -1889,9 +1923,12 @@
     $('btnAttach').onclick = attachLayer;
     $('btnClear').onclick = async () => {
       if (!state.layer) return;
-      const res = await evalHost(`OT_clear(${state.layer.track}, ${state.layer.clip})`, 20000);
-      $('attachMsg').className = 'note ' + (res.ok ? 'ok' : 'bad');
-      $('attachMsg').textContent = res.ok ? `Removed tracking from ${state.layer.name}.` : res.error;
+      try {
+        const res = await evalHost(`OT_clear(${state.layer.track}, ${state.layer.clip})`, 20000);
+        if (!res.ok) window.otMediaErrors.show(res.error);
+      } catch (error) {
+        window.otMediaErrors.show(error.message);
+      }
     };
     $('btnRestart').onclick = () => {
       state.solve = null;
@@ -2012,18 +2049,9 @@
         return;
       }
 
-      if (state.method === 'draw') {
-        state.drawBox = [pt[0], pt[1], pt[0], pt[1]];
-        state.drag = { mode: 'draw', startPt: pt };
-      } else if (state.method === 'poly') {
-        state.poly = state.poly || [];
-        if (state.poly.length >= 3 && Math.hypot(pt[0] - state.poly[0][0], pt[1] - state.poly[0][1]) < 14) {
-          const closed = state.poly.slice();
-          state.poly = null;
-          applySelState({ method: 'poly', poly: closed, refFrame: state.curFrame });
-          return;
-        }
-        state.poly.push(pt);
+      if (state.method === 'poly') {
+        state.poly = [pt];
+        state.drag = { mode: 'lasso', lastPt: pt };
         updateButtons();
         drawCanvas();
       } else if (state.method === 'points') {
@@ -2101,15 +2129,14 @@
         state.panX = state.drag.px + (e.clientX - state.drag.sx);
         state.panY = state.drag.py + (e.clientY - state.drag.sy);
         drawCanvas();
-      } else if (state.drag.mode === 'draw') {
+      } else if (state.drag.mode === 'lasso') {
         const pt = canvasToSolveCoords(e);
-        state.drawBox = [
-          Math.min(state.drag.startPt[0], pt[0]),
-          Math.min(state.drag.startPt[1], pt[1]),
-          Math.max(state.drag.startPt[0], pt[0]),
-          Math.max(state.drag.startPt[1], pt[1]),
-        ];
-        drawCanvas();
+        const last = state.drag.lastPt;
+        if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) >= 3 / Math.max(1, state.zoom)) {
+          state.poly.push(pt);
+          state.drag.lastPt = pt;
+          drawCanvas();
+        }
       } else if (state.drag.mode === 'move' || state.drag.mode === 'freePlane') {
         const dx = (e.clientX - state.drag.sx) * 0.014;
         const dy = (e.clientY - state.drag.sy) * 0.014;
@@ -2154,12 +2181,13 @@
 
     window.addEventListener('mouseup', () => {
       if (!state.drag) return;
-      if (state.drag.mode === 'draw' && state.drawBox) {
-        const [x0, y0, x1, y1] = state.drawBox;
-        state.drawBox = null;
-        if (x1 - x0 > 8 && y1 - y0 > 8) {
-          applySelState({ method: 'poly', poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], refFrame: state.curFrame });
-        }
+      if (state.drag.mode === 'lasso') {
+        const closed = state.poly && state.poly.length >= 3 ? state.poly.slice() : null;
+        state.poly = null;
+        state.drag = null;
+        if (closed) applySelState({ method: 'poly', poly: closed, refFrame: state.curFrame });
+        drawCanvas();
+        return;
       }
       state.drag = null;
       state.hoverGiz = null;
@@ -2237,7 +2265,6 @@
 
     if (state.thumbKey === clipKey) return;
     state.thumbKey = clipKey;
-    $('idleErr').hidden = true;
     $('idleThumb').hidden = true;
     $('idleEmpty').hidden = false;
     const thumbFile = path.join(os.tmpdir(), `ot-thumb-${Date.now()}.jpg`);
@@ -2250,8 +2277,7 @@
         if (state.thumbKey !== clipKey) return;
         if (err || !fs.existsSync(thumbFile)) {
           if (state.screen === 'screenIdle' && !state.busy) {
-            $('idleErr').textContent = 'Preview unavailable. Check that the source file is online and FFmpeg is installed, then click Load Clip.';
-            $('idleErr').hidden = false;
+            window.otMediaErrors.show('Preview unavailable. Check that the source file is online and FFmpeg is installed, then click Load Clip.');
           }
           log('Preview failed: ' + (err ? err.message : 'No thumbnail created'));
           return;
@@ -2280,7 +2306,6 @@
           $('bgName').parentElement.hidden = false;
           $('bgName').textContent = sel.name;
           $('bgMeta').textContent = `${sel.durSec.toFixed(1)}s · ${sel.fps.toFixed(2)} fps` + (sel.fromPlayhead ? ' · At playhead' : '');
-          setStatus(`Ready · ${sel.name}`);
           loadIdlePreviewAndCache(sel);
         } else {
           state.sel = null;
@@ -2291,7 +2316,6 @@
           $('cacheHint').hidden = true;
           $('bgName').parentElement.hidden = true;
           $('bgMeta').textContent = 'Click a clip on Premiere timeline or move playhead over one and press Load Clip';
-          setStatus('Select a timeline clip');
         }
         updateButtons();
       } else if (state.screen === 'screenPlace' && sel && sel.ok && !sel.none) {
@@ -2318,14 +2342,17 @@
           $('bgName').textContent = sel.name;
           $('bgMeta').textContent = `${sel.durSec.toFixed(1)}s · ${sel.fps.toFixed(2)} fps`;
           loadIdlePreviewAndCache(sel);
-          setStatus(`Ready · ${sel.name}`);
           updateButtons();
         }
       } else if (forceLoad && sel && sel.none) {
-        setStatus('No clip found under selection or playhead');
+        window.otMediaErrors.show('Select a video clip in the Premiere timeline.');
       }
-    } catch (_) {
+    } catch (error) {
+      if (state.hostOk || forceLoad) log('Selection failed: ' + error.message);
       state.hostOk = false;
+      if (forceLoad && state.screen === 'screenIdle') {
+        window.otMediaErrors.show('Could not load the selection. Open a sequence and select a video clip.');
+      }
     }
   }
 
@@ -2376,29 +2403,23 @@
     prefs.bindFields(['lensSearch', 'showPts', 'shadowOn', 'shadowMode', 'shadowOp',
       'ignScope', 'placeMode', 'timeBase', 'sizeFree', 'hideBehindCam', 'rtQuality']);
     for (const [id, key] of Object.entries({
-      layoutSeg: 'lay', qPills: 'q', gizmoSeg: 'giz', methodPills: 'm',
+      qPills: 'q', gizmoSeg: 'giz', methodPills: 'm',
       ptUseRow: 'pt', kindSeg: 'k', modeSeg: 'mode',
     })) {
       const saved = prefs.get(id);
       const button = Array.from($(id).querySelectorAll('button')).find((b) => b.dataset[key] === saved);
-      if (button) button.onclick();
-    }
-    let last3D = 'screenIdle';
-    const tracker2 = window.initTracker2D({fs, path, os, cp, evalHost, extRoot, resolveNodeBin, setStatus, log});
-    $('mode2').onclick = () => {
-      if (state.busy || state.screen === 'screen2') return;
-      last3D = state.screen;
-      showScreen('screen2');
-      prefs.set('trackerMode', '2d');
-      tracker2.pollSelection();
-    };
-    $('mode3').onclick = () => {
-      if (state.screen === 'screen2' && !tracker2.busy()) {
-        showScreen(last3D);
-        if (last3D === 'screenPlace') schedulePreviewDraw();
-        prefs.set('trackerMode', '3d');
+      if (button && typeof button.onclick === 'function') {
+        try { button.onclick(); }
+        catch (error) { log('Could not restore ' + id + ': ' + error.message); }
       }
-    };
+    }
+    try {
+      tracker2Panel = window.initTracker2D({fs, path, os, cp, evalHost, extRoot, resolveNodeBin, log});
+    } catch (error) {
+      log('Tracker 2D initialization failed: ' + error.message);
+      window.otMediaErrors.show('Tracker 2D could not start. Reopen the panel to retry.');
+      $('load2').disabled = true;
+    }
     if (prefs.get('trackerMode') === '2d') $('mode2').click();
     applyLayoutClass();
     if (OtTour) OtTour.init();
@@ -2412,7 +2433,9 @@
       log('Premiere host not connected (standalone preview).');
     }
     function pollActiveTracker() {
-      if (state.screen === 'screen2') tracker2.pollSelection();
+      if (state.screen === 'screen2') {
+        if (tracker2Panel) tracker2Panel.pollSelection();
+      }
       else pollPremiere();
     }
     pollActiveTracker();

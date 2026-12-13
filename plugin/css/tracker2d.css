@@ -26,8 +26,6 @@
 #layers2 {height:35px;padding:0 10px;border-radius:7px;background:#121820;}
 #zoomValue2 {color:#8cdaff;font-variant-numeric:tabular-nums;}
 #screen2 button:disabled,#modes button:disabled {cursor:default;opacity:.52;}
-#message2 {padding:9px; border-radius:7px; background:#183042; color:#c5eaff; z-index:1;}
-#message2.bad {background:#421f29; color:#ffd4db;}
 #progress2 {width:100%;accent-color:var(--accent);}
 #screen2 summary {cursor:pointer;color:var(--text-secondary);}
 #screen2 .row-between {font-size:12px;}
@@ -64,7 +62,6 @@
 }
 .tracker-scroll2::-webkit-scrollbar {width:6px;}
 .tracker-scroll2::-webkit-scrollbar-thumb {background:#3a3a40;border-radius:3px;}
-#screen2 > #message2 {margin:0 8px 5px;max-height:52px;overflow:auto;}
 .output-actions2 {
   display:grid;
   flex:none;

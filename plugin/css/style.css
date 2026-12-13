@@ -1173,52 +1173,6 @@ kbd {
 .selftest-box .ok { color: var(--ok); }
 .selftest-box .bad { color: var(--bad); }
 
-/* Bottom Statusbar */
-.statusbar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  border-top: 1px solid var(--glass-border);
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.sb-text {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-}
-
-.layout-seg {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: var(--radius-pill);
-  background: var(--trough-bg);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-.lbtn {
-  height: 20px;
-  padding: 0 7px;
-  border: none;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.lbtn.active {
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--text-primary);
-}
-
 /* Tour Overlay */
 .tour-overlay {
   position: fixed;

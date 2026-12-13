@@ -646,12 +646,10 @@
 
     let inside = collectPoly(false);
     if (inside.length < 3) inside = collectPoly(true);
-    if (inside.length < 3) {
-      return pickTarget(solve, cx, cy, frame, { method: 'poly' });
-    }
+    if (inside.length < 3) return null;
 
     const plane = robustPlane(inside.map((it) => it.p), cPos);
-    if (!plane) return pickTarget(solve, cx, cy, frame, { method: 'poly' });
+    if (!plane || plane.inliers < 3) return null;
     const { orig, dir } = unprojectRay(cam, cx, cy, solve.f, solve.cx, solve.cy, solve.k1 || 0);
     let hit = rayPlaneHit(orig, dir, plane.origin, plane.normal);
     if (!hit) hit = plane.origin;

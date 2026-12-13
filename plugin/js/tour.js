@@ -31,7 +31,7 @@
       {
         sel: '#methodPills',
         title: '2. Placement Tools',
-        body: 'Switch between Auto Surface, Draw Box, Polygon, or Points selection modes depending on the surface geometry.',
+        body: 'Choose Auto Surface, draw a surface by clicking its corners, or select tracked points to fit the target.',
       },
       {
         sel: '#ignorePanel',

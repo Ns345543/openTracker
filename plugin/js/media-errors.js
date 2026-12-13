@@ -20,3 +20,57 @@ window.otMediaErrors = {
     return text || fallback;
   },
 };
+
+(() => {
+  const toast = document.getElementById('errorToast');
+  const label = document.getElementById('errorText');
+  const copy = document.getElementById('copyError');
+  const actions = document.querySelector('.output-actions2');
+  const duration = 900;
+  let timer, revision = 0;
+  function dismiss() {
+    revision++;
+    clearTimeout(timer);
+    toast.hidden = true;
+  }
+  function positionToast() {
+    if (toast.hidden) return;
+    toast.style.bottom = (actions.offsetHeight + 8) + 'px';
+  }
+  const observer = new ResizeObserver(positionToast);
+  observer.observe(actions);
+  document.getElementById('closeError').onclick = dismiss;
+  toast.onkeydown = event => { if (event.key === 'Escape') dismiss(); };
+  window.otMediaErrors.show = text => {
+    revision++;
+    copy.textContent = 'Copy';
+    toast.hidden = false;
+    label.textContent = text || 'Could not complete this action. Please retry.';
+    positionToast();
+    clearTimeout(timer);
+    timer = setTimeout(dismiss, duration);
+  };
+  copy.onclick = async () => {
+    const current = revision;
+    const text = label.textContent;
+    let copied = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (_) {
+      // Older Premiere panels may only support the legacy clipboard command.
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.style.cssText = 'position:fixed;left:-9999px';
+      document.body.appendChild(field);
+      try {
+        field.select();
+        copied = document.execCommand('copy');
+      } catch (_) {} finally { field.remove(); }
+    }
+    if (current !== revision) return;
+    copy.textContent = copied ? 'Copied' : 'Retry';
+    clearTimeout(timer);
+    timer = setTimeout(dismiss, copied ? 400 : duration);
+  };
+})();

@@ -140,13 +140,15 @@ function solveWorker(tracksPrefix, k1, fov, outPath, keepShort = true) {
   });
 }
 
-async function runLensSearch(tracksPrefix, data, fov, tmpPrefix) {
+async function runLensSearch(tracksPrefix, data, fov, tmpPrefix, onProgress) {
   const coarseGrid = [0, 0.15, 0.3, 0.45];
-  const coarseRes = await Promise.all(
-    coarseGrid.map((k1, i) =>
-      solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.c${i}.json`).catch(() => null)
-    )
-  );
+  let completed = 0;
+  const coarseRes = await Promise.all(coarseGrid.map(async (k1, i) => {
+    const result = await solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.c${i}.json`).catch(() => null);
+    completed++;
+    if (onProgress) onProgress(0.55 + 0.25 * (completed / coarseGrid.length), 'Testing lens distortion');
+    return result;
+  }));
   let best = null;
   for (let i = 0; i < coarseRes.length; i++) {
     const r = coarseRes[i];
@@ -163,11 +165,14 @@ async function runLensSearch(tracksPrefix, data, fov, tmpPrefix) {
   }
 
   const fineGrid = [best.k1 - 0.075, best.k1 + 0.075].filter((v) => v >= -0.2 && v <= 0.8);
-  const fineRes = await Promise.all(
-    fineGrid.map((k1, i) =>
-      solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.f${i}.json`).catch(() => null)
-    )
-  );
+  completed = 0;
+  if (onProgress) onProgress(0.81, 'Refining lens distortion');
+  const fineRes = await Promise.all(fineGrid.map(async (k1, i) => {
+    const result = await solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.f${i}.json`).catch(() => null);
+    completed++;
+    if (onProgress) onProgress(0.81 + 0.12 * (completed / Math.max(1, fineGrid.length)), 'Refining lens distortion');
+    return result;
+  }));
   let bestFile = best.outPath;
   for (const r of fineRes) {
     if (r && r.ok && r.consistency > best.consistency) {
@@ -269,7 +274,8 @@ async function cmdAnalyze(flags) {
       tracksPrefix,
       { ...meta, tracks },
       fov,
-      outPath + '.lens'
+      outPath + '.lens',
+      (p, msg) => emit({ stage: 'lens', pct: Math.round(60 + p * 35), msg })
     );
   } else {
     solve = solveFast(tracks, actualW, actualH, {

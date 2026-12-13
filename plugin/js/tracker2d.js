@@ -1,4 +1,4 @@
-﻿window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,setStatus,log}){
+﻿window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log}){
 
   const $=id=>document.getElementById(id), cv=$('canvas2'),g=cv.getContext('2d');
   const buffer=document.createElement('canvas'),ctx=buffer.getContext('2d',{willReadFrequently:true});
@@ -16,9 +16,12 @@
   }
   const standardChannels=['position','rotation','scale'];
   const outputFields={position:'writePosition2',rotation:'writeRotation2',scale:'writeScale2'};
-  if(channels.perspective){
-    standardChannels.forEach(key=>{channels[key]=false;});
+  function normalizeChannels(){
+    // Position is the base for all standard tracks, including older saved selections.
+    channels.position=!channels.perspective;
+    if(channels.perspective)channels.rotation=channels.scale=false;
   }
+  normalizeChannels();
   function outputChannels(){
     if(channels.perspective)return {...channels};
     const selected={perspective:false};
@@ -68,10 +71,8 @@
     setZoom(level+(e.deltaY<0?1:-1),(e.clientX-b.left)*cv.width/b.width,(e.clientY-b.top)*cv.height/b.height);
   },{passive:false});
   function message(text,bad=false){
-    $('message2').hidden=!text;
-    $('message2').textContent=text;
-    $('message2').className=bad?'bad':'';
-    if($('screen2').classList.contains('active'))setStatus(text||'Tracker 2D');
+    if(bad)window.otMediaErrors.show(text);
+    else if(text&&log)log('Tracker 2D: '+text);
   }
   function controls(){
     const corner=mode==='corner';
@@ -79,7 +80,7 @@
     const output=outputChannels();
     const hasOutput=Object.values(output).some(Boolean);
     $('hint2').textContent=corner?'Place four handles on a flat surface.':
-      selected.length?'Place the box over a clear detail.':'Select a property to track.';
+      'Place the box over a clear detail.';
     $('destination2').hidden=corner;
     $('warpHint2').hidden=!corner;
     $('zoomWrap2').hidden=!output.scale;
@@ -120,6 +121,10 @@
     types.forEach(b=>{
       b.classList.toggle('active',channels[b.dataset.type]);
       b.setAttribute('aria-pressed',String(channels[b.dataset.type]));
+      if(b.dataset.type==='position'){
+        b.setAttribute('aria-disabled',String(channels.position||b.disabled));
+        b.title=channels.position?'Position is included in all standard tracks':'Switch to Position';
+      }
     });
   }
   async function run(fn,cancel=false,selectedClip){
@@ -142,12 +147,13 @@
         message(brief,true);
       }
     }
-    finally{child=null;busy=false;loading=false;$('stop2').hidden=true;$('progress2').hidden=true;controls();}
+    finally{
+      child=null;busy=false;loading=false;$('stop2').hidden=true;$('progress2').hidden=true;controls();
+    }
   }
   function check(){if(stopped)throw Error('Stopped');}
   function progress(n,total){
     $('progress2').hidden=false;$('progress2').value=n/total;
-    setStatus(n+' / '+total+' frames');
   }
   async function host(name,...args){
     const r=await evalHost(name+'('+args.map(v=>JSON.stringify(v)).join(',')+')',120000);
@@ -562,13 +568,14 @@
   };
   types.forEach(b=>b.onclick=()=>{
     const key=b.dataset.type;
+    if(key==='position'&&channels.position)return;
     if(key==='perspective'){
       channels.perspective=!channels.perspective;
-      standardChannels.forEach(name=>{channels[name]=false;});
     }else{
       channels[key]=!channels[key];
       channels.perspective=false;
     }
+    normalizeChannels();
     for(const name of Object.keys(channels))prefs.set('channel2.'+name,channels[name]);
     const next=trackingMode();
     if(results){

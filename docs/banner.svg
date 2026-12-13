@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <title>openTracker for Premiere Pro</title>
+  <rect width="1200" height="320" rx="20" fill="#0c0e11"/>
+  <g stroke="#293239" fill="none">
+    <path d="M890 90L150 320"/>
+    <path d="M890 90L240 320"/>
+    <path d="M890 90L330 320"/>
+    <path d="M890 90L420 320"/>
+    <path d="M890 90L510 320"/>
+    <path d="M890 90L600 320"/>
+    <path d="M890 90L690 320"/>
+    <path d="M890 90L780 320"/>
+    <path d="M890 90L870 320"/>
+    <path d="M890 90L960 320"/>
+    <path d="M890 90L1050 320"/>
+    <path d="M890 90L1140 320"/>
+    <path d="M890 90L1230 320"/>
+    <path d="M890 90L1320 320"/>
+    <path d="M890 90L1410 320"/>
+    <path d="M890 90L1500 320"/>
+    <path d="M890 90L1590 320"/>
+    <path d="M890 90L1680 320"/>
+    <path d="M670 160H1160M600 184H1160M540 216H1160M470 260H1160M410 316H1160"/>
+  </g>
+  <path fill="#0c0e11" d="M0 60H540V235H0Z"/>
+  <g font-family="Arial, sans-serif">
+    <text x="58" y="99" fill="#bfc8d0" font-size="23">Adobe Premiere Pro  /  Windows</text>
+    <text x="52" y="190" font-size="90" font-weight="700" letter-spacing="-5" fill="white">open<tspan fill="#64e4d4">Tracker</tspan></text>
+    <text x="58" y="243" font-size="25" fill="#d8dce2">3D camera tracking · 2D motion · Stabilization</text>
+  </g>
+  <g fill="none" stroke="#64e4d4">
+    <path d="M625 245C735 247 771 82 893 132S1043 201 1127 60" stroke-width="3"/>
+    <g stroke-width="2" fill="#0c0e11">
+      <path transform="translate(625 245)" d="M0 -8L8 0 0 8 -8 0Z"/>
+      <path transform="translate(893 132)" d="M0 -8L8 0 0 8 -8 0Z"/>
+      <path transform="translate(1127 60)" d="M0 -8L8 0 0 8 -8 0Z"/>
+    </g>
+    <path stroke="white" stroke-width="4" d="M832 102V72H862M924 72H954V102M954 162V192H924M862 192H832V162"/>
+    <path stroke="white" stroke-width="2" d="M874 132H912M893 113V151"/>
+  </g>
+</svg>
