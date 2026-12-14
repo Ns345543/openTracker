@@ -1,0 +1,93 @@
+/* Compact Premiere workspace */
+
+#app #screen2 .tracker-scroll2 {padding:8px}
+#app #screen2 .panel-card {padding:11px}
+#app #screen2 .card-head {margin-bottom:9px;min-height:28px}
+#app #screen2 .card-title,.reviewTitle {font-size:13px;font-weight:600;letter-spacing:.01em;}
+#screen2 button svg {flex:none}
+#app #screen2 :is(.chip,.step-btn,#viewTools2 button,#types2 button,.ot-picker) {
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:6px;
+  font-size:12px;font-weight:500;min-height:29px;height:auto;padding:5px 8px
+}
+
+#app #screen2 :is(button,input,summary):focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+
+
+#app #screen2 #stage2 {border-radius:6px}
+#app #screen2 #empty2 {width:100%;padding:26px 10px;font-size:12px;line-height:1.6;}
+#empty2 svg {display:block;width:34px;height:34px;margin:0 auto 9px;stroke-width:1.3}
+#empty2 strong {display:block;font-size:14px;margin-bottom:3px}
+#app #screen2 #scrub2 {margin:5px 0 0;gap:7px}
+#app #screen2 .step-btn {min-width:26px;padding:0;font-size:19px}
+#app #screen2 #count2 {font-size:12px;font-variant-numeric:tabular-nums}
+#app #screen2 #viewTools2 {margin-top:7px}
+#app #screen2 #viewTools2 button {min-height:26px;padding:2px 8px}
+
+#app #screen2 #targetShapes2 {border-radius:7px;padding:3px;gap:2px}
+#app #screen2 #targetShapes2 button {padding:3px;gap:5px}
+#app #screen2 #types2 button {min-height:41px;gap:8px}
+
+#app #screen2 #targetShapes2 button:disabled {opacity:.78}
+#screen2 .settingsGrid {display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:8px}
+#app #screen2 .settingsGrid label {display:block;font-size:12px;margin:0 0 5px;font-weight:500}
+#app #screen2 .ot-picker {width:100%;min-height:34px;justify-content:space-between;padding:5px 10px}
+#screen2 .optionsRow {display:flex;gap:3px 10px;flex-wrap:wrap;justify-content:space-between;margin:8px 0 0}
+#screen2 .optionsRow label {display:flex;gap:5px;align-items:center;min-height:26px;cursor:pointer;font-size:12px;}
+#screen2 .optionsRow input {margin:0;cursor:pointer}
+#app #screen2 :is(#track2,#paste2) {font-weight:650;border-radius:7px;min-height:37px}
+
+#app #screen2 :is(#track2,#paste2):disabled {opacity:1;}
+
+
+#app #screen2 .output-actions2 button {display:flex;align-items:center;justify-content:center;gap:7px}
+#screen2 .reviewTitle {margin-top:14px}
+#screen2 #confidence2 {border-radius:3px;}
+#app #screen2 [hidden] {display:none!important}
+@media(min-width:390px){
+  #app #screen2 #types2 {grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,1.22fr)}
+  #app #screen2 #types2 button {flex-direction:column;gap:5px;min-height:55px;padding:5px 1px}
+}
+@media(max-width:350px){
+  #app #screen2 .panel-card {padding:8px}
+  #app #screen2 #targetShapes2 button {flex-direction:column;gap:3px}
+  #app #screen2 .ot-picker {padding:5px}
+  #app #screen2 .output-actions2 svg {display:none}
+}
+@media(max-width:295px){
+  #screen2 .settingsGrid {grid-template-columns:1fr}
+  #app #screen2 #types2 button {flex-direction:column;gap:3px}
+}
+@media(min-width:670px){
+  #screen2 .two-grid:has(#output2[hidden]) {grid-template-columns:1fr}
+  #screen2 .two-grid:has(#output2[hidden]) .two-stack:first-child {grid-template-columns:minmax(0,1fr) minmax(302px,39%);align-items:start}
+}
+@media(prefers-reduced-motion:reduce){#screen2 * {animation:none!important;transition:none!important}}
+
+#app #screen2 .settingsGrid .ot-picker {justify-content:space-between;min-height:34px}
+#app #screen2 #targetShapes2 .chip {display:flex}
+
+
+
+#app #screen2 #source2 {font-weight:500}
+
+
+
+#screen2 .settingsGrid label {color:var(--text-secondary)}
+
+#screen2 .liveStrip2 {display:flex;align-items:center;gap:10px;margin-top:8px}
+#screen2 .liveStrip2 #progress2 {flex:1;min-width:0;margin:0}
+#app #screen2 .liveStrip2 #stop2 {width:auto;min-width:70px;margin:0;min-height:30px}
+
+#screen2 .settingsGrid {margin-top:12px}
+
+#app #repair2 {margin-top:12px}
+#app #repair2 .reviewTitle {display:flex;align-items:center;justify-content:space-between;margin:0}
+#app #repair2 #confidence2 {display:block;margin:5px 0 8px;height:12px}
+#repair2 .reviewRange,#repair2 .reviewActions {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;align-items:center}
+#repair2 .reviewActions {margin-top:6px}
+#app #repair2 .chip {min-height:28px;padding:4px 2px;gap:4px}
+#app #repair2 #revert2 {padding:3px 6px;border:0;background:transparent;min-height:25px}
+#repair2 #range2 {text-align:center;font-size:12px;font-variant-numeric:tabular-nums;color:var(--text-secondary)}
+#app #repair2 #both2 {background:var(--text-primary);color:var(--bg-root);font-weight:600}
+#app #repair2 #both2:hover:enabled {background:var(--accent-hover)}
+@media(max-width:345px){#app #repair2 .reviewActions .chip {font-size:11px}}

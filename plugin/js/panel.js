@@ -191,9 +191,8 @@
       if (el) {
         const active = s === id;
         el.classList.toggle('active', active);
-        // Keep the view switch explicit in CEP's embedded Chromium, where
-        // stale flex/layout state can otherwise leave a newly active screen hidden.
-        el.style.display = active ? 'flex' : 'none';
+        // The footage screen switches between flex and grid as the dock resizes.
+        el.style.display = active ? (s === 'screenIdle' ? '' : 'flex') : 'none';
       }
     });
     if (id !== 'screenGuide') state.prevScreen = id;
@@ -220,10 +219,6 @@
       if (state.screen !== 'screen2') last3DScreen = state.screen;
       showScreen('screen2');
       if (prefs) prefs.set('trackerMode', '2d');
-      if (tracker2Panel) {
-        try { tracker2Panel.pollSelection(); }
-        catch (error) { log(`Tracker 2D selection check failed: ${error.message}`); }
-      }
       return;
     }
     if (state.screen === 'screen2' && tracker2Panel && tracker2Panel.busy()) return;
@@ -268,7 +263,7 @@
       (clip.fps || 30).toFixed(3),
       width,
       lens ? 1 : 0,
-      'v2',
+      'v3', $('solver3').value,clip.srcInSec,
     ].join('|');
     const hash = crypto.createHash('md5').update(raw).digest('hex').slice(0, 16);
     return path.join(cacheRoot, hash);
@@ -1062,7 +1057,7 @@
         layer.nh = info.nh;
         layer.info = info;
         document.querySelectorAll('#kindSeg .seg').forEach((b) => {
-          b.classList.toggle('active', b.dataset.k === (window.otPreferences.get('kindSeg') || info.kind));
+          b.classList.toggle('active', b.dataset.k === ((window.otPreferences.get('kindSeg') || info.kind) === 'text' ? 'text' : 'graphic'));
         });
         document.querySelectorAll('#modeSeg .seg').forEach((b) => {
           const preferredMode = window.otPreferences.get('modeSeg');
@@ -1093,6 +1088,10 @@
 
   async function startAnalysis(forceRetrack) {
     if (!state.sel || state.busy) return;
+    if($('solver3').value==='colmap'&&!fs.existsSync(path.join(process.env.APPDATA,'openTracker','engines-v1','Scripts','python.exe'))){
+      window.otMediaErrors.show('Run scripts/setup-engines.ps1 to install COLMAP first.');
+      return;
+    }
     const clip = state.sel;
     const issue = window.otMediaErrors.sourceIssue(clip);
     if (issue) {
@@ -1101,7 +1100,7 @@
     }
 
     const quality = parseInt($('quality').value, 10) || 960;
-    const lens = $('lensSearch').checked;
+    const lens = $('solver3').value!=='colmap' && $('lensSearch').checked;
     const cacheDir = computeCacheDir(clip, quality, lens);
     const workDir = cacheDir || path.join(os.tmpdir(), 'opentracker-' + Date.now());
     const solveFile = path.join(workDir, 'solve.json');
@@ -1145,10 +1144,16 @@
       '--out', solveFile,
       '--previews', prevDir,
     ];
-    if (lens) args.push('--lens');
+    if (lens && $('solver3').value!=='colmap') args.push('--lens');
 
     log(`Spawning CLI analyze (${quality}p, lens=${lens})`);
-    const child = cp.spawn(resolveNodeBin(), args, {
+    const external = $('solver3').value==='colmap';
+    const python=path.join(process.env.APPDATA,'openTracker','engines-v1','Scripts','python.exe');
+    if(external){
+      if(!fs.existsSync(python))throw Error('Install optional engines first.');
+      args.splice(0,2,path.join(extRoot(),'engine','optional.py'),'camera');
+    }
+    const child = cp.spawn(external?python:resolveNodeBin(), args, {
       windowsHide: true,
       cwd: path.join(extRoot(), 'engine'),
     });
@@ -1207,7 +1212,7 @@
       if (code !== 0 && (!lastJson || !lastJson.ok)) {
         showScreen('screenIdle');
         const details = (lastJson && lastJson.error) || stderr.trim();
-        window.otMediaErrors.show(window.otMediaErrors.brief(details, 'Could not analyze the video. Try another clip.'));
+        window.otMediaErrors.show(external&&lastJson&&lastJson.error?lastJson.error:window.otMediaErrors.brief(details, 'Could not analyze the video. Try another clip.'));
         log(`Analyze failed: ${details || code}`);
         updateButtons();
         return;
@@ -1601,7 +1606,7 @@
   function runResolveIgnore() {
     if (!state.solve || !state.ignDirty || state.busy) return;
     const tracksPrefix = state.solve.tracksPrefix;
-    if (!tracksPrefix) return;
+    if (!tracksPrefix) return window.otMediaErrors.show('Use the built-in camera solver for exclusion masks.');
     const ignPath = path.join(state.workDir, 'ignore.json');
     const outPath = path.join(state.workDir, 'solve.json');
     fs.writeFileSync(ignPath, JSON.stringify(state.ign));
@@ -1735,7 +1740,6 @@
         btn.classList.add('active');
         $('quality').value = btn.dataset.q;
         window.otPreferences.set('qPills', btn.dataset.q);
-        $('qualityWidth').textContent = btn.textContent + ' · ' + btn.dataset.q + ' px';
       };
     });
 
@@ -1764,21 +1768,6 @@
         state.pickedPts = [];
         state.hoverPreview = null;
         state.hoverTarget = null;
-        $('ptUseRow').hidden = state.method !== 'auto' && state.method !== 'points';
-        drawCanvas();
-      };
-    });
-
-    document.querySelectorAll('#ptUseRow .chip').forEach((btn) => {
-      btn.onclick = () => {
-        document.querySelectorAll('#ptUseRow .chip').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        state.ptUse = btn.dataset.pt;
-        window.otPreferences.set('ptUseRow', state.ptUse);
-        state.pickedPts = [];
-        if (activeSlot().selState && state.method === 'auto') {
-          applySelState(activeSlot().selState, false);
-        }
         drawCanvas();
       };
     });
@@ -1841,14 +1830,14 @@
       rebuildTrack(false, true);
     };
     $('sizeN').onchange = (e) => {
-      const cap = $('sizeFree').checked ? 200 : 100;
+      const cap = 200;
       activeSlot().size = Math.max(4, Math.min(cap, parseFloat(e.target.value) || 28));
       $('size').value = activeSlot().size;
       rebuildTrack(false, true);
     };
     $('sizeN').addEventListener('wheel', (e) => {
       e.preventDefault();
-      const cap = $('sizeFree').checked ? 200 : 100;
+      const cap = 200;
       const step = e.shiftKey ? 1 : 2;
       const next = Math.max(4, Math.min(cap, Math.round((activeSlot().size || 28) + (e.deltaY < 0 ? step : -step))));
       activeSlot().size = next;
@@ -1878,11 +1867,10 @@
       rebuildTrack(false, true);
     };
 
-    $('sizeFree').onchange = (e) => { $('size').max = e.target.checked ? '200' : '100'; };
     $('btnSizeMax').onclick = () => {
       const slot = activeSlot();
       if (!slot.target || !state.solve || !OtAttach) return;
-      const cap = $('sizeFree').checked ? 200 : 100;
+      const cap = 200;
       const maxSz = Math.min(cap, OtAttach.computeSizeMax(slot.target, state.solve, {
         dx: slot.off[0], dy: slot.off[1], dz: slot.off[2],
         rx: slot.rot[0], ry: slot.rot[1], spin: slot.rot[2],
@@ -1939,7 +1927,6 @@
     };
     $('btnRetrack').onclick = () => {
       if (!state.bg || !state.solve) return;
-      document.querySelector('#qPills [data-q="' + $('rtQuality').value + '"]').click();
       state.retrack = { oldW: state.solve.width, oldH: state.solve.height };
       state.sel = state.bg;
       runAnalyze(true);
@@ -2160,7 +2147,7 @@
         const my = ((e.clientY - r.top) / Math.max(1, r.height)) * canvas.height;
         const d0 = Math.max(8, Math.hypot(state.drag.cornerPt[0] - cPt[0], state.drag.cornerPt[1] - cPt[1]));
         const d1 = Math.max(6, Math.hypot(mx - cPt[0], my - cPt[1]));
-        const cap = $('sizeFree').checked ? 200 : 100;
+        const cap = 200;
         const slot = activeSlot();
         slot.size = Math.max(4, Math.min(cap, Math.round(state.drag.size0 * (d1 / d0))));
         syncTargetToUI();
@@ -2211,19 +2198,10 @@
     near.sort((a, b) => a.d - b.d);
     if (!near.length) return;
 
-    if (state.ptUse === 'one') {
-      state.pickedPts = [near[0].id];
-    } else if (state.ptUse === 'surface') {
-      state.pickedPts = near.slice(0, 6).map((x) => x.id);
-    } else if (state.ptUse === 'area') {
-      state.pickedPts = near.filter((x) => x.d < 140).slice(0, 18).map((x) => x.id);
-      if (!state.pickedPts.length) state.pickedPts = [near[0].id];
-    } else {
-      const id = near[0].id;
-      const i = state.pickedPts.indexOf(id);
-      if (i >= 0) state.pickedPts.splice(i, 1);
-      else state.pickedPts.push(id);
-    }
+    const id = near[0].id;
+    const i = state.pickedPts.indexOf(id);
+    if (i >= 0) state.pickedPts.splice(i, 1);
+    else state.pickedPts.push(id);
     applySelState({
       method: 'points',
       ptUse: state.ptUse,
@@ -2235,7 +2213,7 @@
   function loadIdlePreviewAndCache(sel) {
     if (!sel || !sel.mediaPath || !fs || !path) return;
     const quality = parseInt($('quality').value, 10) || 960;
-    const lens = $('lensSearch').checked;
+    const lens = $('solver3').value!=='colmap' && $('lensSearch').checked;
     const cacheDir = computeCacheDir(sel, quality, lens);
     const solveFile = cacheDir ? path.join(cacheDir, 'solve.json') : null;
     const prevDir = cacheDir ? path.join(cacheDir, 'prev') : null;
@@ -2401,10 +2379,10 @@
     wireUI();
     const prefs = window.otPreferences;
     prefs.bindFields(['lensSearch', 'showPts', 'shadowOn', 'shadowMode', 'shadowOp',
-      'ignScope', 'placeMode', 'timeBase', 'sizeFree', 'hideBehindCam', 'rtQuality']);
+      'ignScope', 'placeMode', 'timeBase', 'hideBehindCam']);
     for (const [id, key] of Object.entries({
       qPills: 'q', gizmoSeg: 'giz', methodPills: 'm',
-      ptUseRow: 'pt', kindSeg: 'k', modeSeg: 'mode',
+      kindSeg: 'k', modeSeg: 'mode',
     })) {
       const saved = prefs.get(id);
       const button = Array.from($(id).querySelectorAll('button')).find((b) => b.dataset[key] === saved);
@@ -2432,14 +2410,17 @@
     } catch (_) {
       log('Premiere host not connected (standalone preview).');
     }
-    function pollActiveTracker() {
-      if (state.screen === 'screen2') {
-        if (tracker2Panel) tracker2Panel.pollSelection();
-      }
-      else pollPremiere();
-    }
-    pollActiveTracker();
-    setInterval(pollActiveTracker, 700);
+    window.otCanReload = () => !state.busy && !state.child && !state.sel && !state.bg &&
+      (state.screen === 'screenIdle' || state.screen === 'screen2') &&
+      (!tracker2Panel || !tracker2Panel.hasWork());
+    // Only offer the optional camera solver if the local environment exists.
+    if(fs && path && process.env.APPDATA)
+      $('solverOptions3').hidden=!fs.existsSync(path.join(process.env.APPDATA,'openTracker','engines-v1','Scripts','python.exe'));
+    $('solver3').onchange=()=>{
+      $('solverOptions3').querySelector('summary').textContent=$('solver3').value==='colmap'?'Solver options · COLMAP':'Solver options';
+      $('lensSearch').disabled=$('solver3').value==='colmap';
+      $('cacheHint').hidden=true;
+    };
   }
 
   document.addEventListener('DOMContentLoaded', boot);

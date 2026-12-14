@@ -6,7 +6,7 @@
     balanced:'Good for most shots',
     accurate:'Search farther for fast movement',
     fast:'Search a smaller area for speed',
-    smooth:'Reduce jitter after tracking'
+    ultra:'Up to 2160 px · best for fine detail'
   };
   function close(){
     if(!active)return;
@@ -37,9 +37,29 @@
       button.disabled=select.disabled||!Array.from(select.options).some(o=>o.value&&!o.disabled);
       if(active&&active.button===button)close();
     }
-    function open(){
+    let fetching=false;
+    async function open(key){
+      if(fetching)return;
       close();
       if(button.disabled)return;
+      if(select.beforeOpen){
+        fetching=true;
+        button.focus();
+        button.setAttribute('aria-busy','true');
+        label.textContent='Loading layers…';
+        let cancelled=false;
+        const cancel=()=>{cancelled=true;};
+        button.addEventListener('blur',cancel);
+        try{
+          const ready=await select.beforeOpen();
+          if(!ready||cancelled||button.disabled||active)return;
+        }finally{
+          fetching=false;
+          button.removeEventListener('blur',cancel);
+          button.removeAttribute('aria-busy');
+          sync();
+        }
+      }
       const menu=document.createElement('div');
       menu.className='ot-options';
       menu.id=select.id+'Options';
@@ -114,9 +134,11 @@
         }
       }};
       highlight(cursor);
+      if(key&&active)active.key(key);
     }
     button.onclick=()=>active&&active.button===button?close():open();
     button.onkeydown=e=>{
+      if(fetching&&e.key==='Escape'){button.blur();return;}
       if(e.key==='Tab'){close();return;}
       const typeahead=e.key.length===1&&e.key!==' '&&!e.ctrlKey&&!e.altKey&&!e.metaKey;
       if(!typeahead&&!['ArrowDown','ArrowUp','Enter',' ','Home','End','Escape'].includes(e.key))return;
@@ -124,8 +146,7 @@
       e.preventDefault();
       if(active&&active.button===button)active.key(e.key);
       else if(e.key!=='Escape'){
-        open();
-        if(typeahead&&active)active.key(e.key);
+        open(typeahead?e.key:null);
       }
     };
     select.after(button);

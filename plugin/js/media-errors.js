@@ -10,6 +10,7 @@ window.otMediaErrors = {
 
   brief(details, fallback) {
     const text = String(details || '');
+    if (/Source ended before the selected range/i.test(text)) return 'The video ended before the last preview frame. Reload the clip to refresh its frame range.';
     if (/FFmpeg is missing|spawn.*ffmpeg.*ENOENT/i.test(text)) return 'FFmpeg is unavailable. Check the openTracker installation.';
     if (/no such file or directory|file not found/i.test(text)) return 'Media file is missing. Relink the clip in Premiere and try again.';
     if (/cannot read video dimensions|matches no streams|does not contain any stream/i.test(text)) {
@@ -26,7 +27,7 @@ window.otMediaErrors = {
   const label = document.getElementById('errorText');
   const copy = document.getElementById('copyError');
   const actions = document.querySelector('.output-actions2');
-  const duration = 900;
+  const duration = 1200;
   let timer, revision = 0;
   function dismiss() {
     revision++;

@@ -1,0 +1,84 @@
+/* Track 3D layout. All colors come from the existing monochrome skin. */
+#app :is(#screenIdle,#screenWork,#screenPlace) .card-title {font-size:13px;font-weight:600}
+#app :is(#btnRefreshClip,#btnRefreshLayers,#btnCancel,#btnAttach) {display:inline-flex;align-items:center;justify-content:center;gap:6px}
+#app #screenIdle .card-head {margin-bottom:10px}
+#app #idleStage {border-radius:7px;max-height:38vh}
+#idleEmpty strong {font-size:14px;color:var(--text-primary)}
+#app #idleEmpty {gap:6px;font-size:12px;line-height:1.45;color:var(--text-secondary)}
+#app #cardSelection .clip-summary:not([hidden]) {display:flex;gap:4px;flex-direction:column;align-items:start;margin:9px 0 0}
+#app #bgName {max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+#app #bgMeta,#app #qualityWidth {font-size:12px;color:var(--text-secondary);font-variant-numeric:tabular-nums}
+#cardQuality .solverRow {display:grid;grid-template-columns: minmax(94px,1fr) minmax(130px,1.4fr);align-items:center;gap:8px}
+#cardQuality .solverRow label,.resolutionLabel {font-size:12px;color:var(--text-secondary)}
+#cardQuality .resolutionLabel {margin:13px 0 6px}
+#app #qPills,#app #methodPills {padding:0;gap:5px;background:none;border:0;border-radius:0}
+#app #qPills .seg,#app #methodPills .seg {
+ display:flex;flex-direction:column;align-items:center;justify-content:center;
+ gap:5px;height:auto;min-height:55px;border-radius:7px;padding:6px 2px;font-size:12px;
+ background:var(--trough-bg);border:1px solid var(--outline);color:var(--text-primary)
+}
+#app #qPills .seg::after {content:attr(data-q) " px";font:500 11px var(--font-sans);color:var(--text-secondary)}
+#app :is(#qPills,#methodPills) .seg:hover {border-color:var(--text-muted)}
+#app :is(#qPills,#methodPills) .seg.active {background:var(--text-primary);color:var(--bg-root);border-color:var(--text-primary)}
+#app #qPills .seg.active::after {color:var(--pressed)}
+#app #cardQuality .lg-toggle-row {border-top:1px solid var(--line);padding:12px 0 0;margin-top:12px}
+#app #cardQuality .toggle-sub {font-size:12px;line-height:1.5}
+#app #btnTrack,#app #btnCancel {width:100%;min-height:38px}
+#app #screenWork .work-card {width:100%;max-width:880px;margin-inline:auto}
+.analysisLabel {display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-secondary);margin-bottom:13px}
+#app .work-head {display:flex;align-items:center;gap:8px;justify-content:space-between}
+#app #wTitle {font:600 16px/1.35 var(--display)}
+#app #wFrames {font:500 12px/1.5 var(--font-sans);text-transform:none;letter-spacing:normal;color:var(--text-secondary)}
+#app #wPct {font:600 24px var(--display);font-variant-numeric:tabular-nums}
+#app #screenWork .work-foot {display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:12px;font-variant-numeric:tabular-nums}
+#app #liveStage {border-radius:7px;margin:14px 0}
+#app #screenWork .progress-track {height:5px}
+#app #btnCancel {margin-top:16px}
+#app #screenPlace .place-toolbar {gap:6px}
+#app #screenPlace .view-hud-bar {gap:6px;padding:6px}
+#app #screenPlace .hud-btn {min-height:28px;padding:3px 7px;font-size:12px}
+#app #screenPlace .scrubber-bar {gap:7px}
+#app #frameReadout {font-size:12px;font-variant-numeric:tabular-nums}
+#app #screenPlace .place-inspector-col details summary {display:flex;align-items:center;gap:8px;min-height:30px;cursor:pointer}
+#app #screenPlace summary svg {flex:none}
+#app #screenPlace .attach-card .sublabel {display:block;margin-bottom:6px;text-transform:none;letter-spacing:normal;font-size:12px;font-weight:500;color:var(--text-secondary)}
+#app #screenPlace .attach-card .grid-2 {gap:10px}
+#app #screenPlace .attach-card .seg {min-height:31px;font-size:12px}
+#app #screenPlace .attach-card .row-between {gap:6px}
+#app #methodHint {margin-top:9px;font-size:12px;line-height:1.45;color:var(--text-secondary)}
+
+@media(max-width:365px){
+ #app #qPills {grid-template-columns:repeat(2,minmax(0,1fr))}
+ #app #qPills .seg {min-height:45px;gap:3px}
+ #app #screenIdle #qualityWidth {font-size:11px}
+ #app #screenPlace .hud-btn {padding:3px 5px}
+}
+@media(min-width:660px){
+ #app #screenIdle.active {display:grid;grid-template-columns:minmax(0,1fr) minmax(324px,41%);align-content:start;align-items:start}
+ #app #cardSelection {grid-row:1/3}
+ #app #screenIdle .action-stack {grid-column:2;padding:0}
+}
+
+#app #screenPlace .place-inspector-col details summary {justify-content:flex-start}
+#app #screenPlace .place-inspector-col details summary::after {margin-left:auto;flex:none}
+#app #screenIdle .action-stack {position:sticky;bottom:0;z-index:2}
+#app #screenIdle #cardSelection {min-width:0}
+#app #screenIdle :is(#qPills,#methodPills) svg,#app #screenPlace button svg {pointer-events:none}
+@media(max-height:680px){
+ #app #idleStage {max-height:23vh}
+ #app #screenIdle .panel-card {padding:9px}
+ #app #screenIdle .card-head {margin-bottom:6px}
+ #app #cardQuality .resolutionLabel {margin-top:8px}
+ #app #cardQuality .lg-toggle-row {margin-top:8px;padding-top:8px}
+ #app #qPills .seg {min-height:44px;gap:2px}
+}
+@media(min-width:660px){
+ #app #screenIdle .action-stack {position:static}
+ #app #screenIdle #idleStage {max-height:52vh}
+}
+@media(min-width:660px){#app #screenIdle.active {grid-template-rows:max-content 1fr}}
+
+#app #solverOptions3 summary,#app #diagnostics3 summary {font-size:12px;color:var(--text-secondary);cursor:pointer;padding:5px 0}
+#app #solverOptions3 .solverRow {margin-top:6px}
+#app #kindSeg {grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
+#app #kindSeg .seg {white-space:normal;line-height:1.2;height:auto}

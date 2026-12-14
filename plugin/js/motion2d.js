@@ -1,4 +1,4 @@
-﻿// Pixel coordinates in preview space. Fit a similarity transform with pairwise consensus.
+// Pixel coordinates in preview space. Fit a similarity transform with pairwise consensus.
 (function(scope){
   'use strict';
   const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
@@ -40,20 +40,30 @@
     return {a:model.angle,s:model.size,x:x-u*model.co+v*model.si,y:y-u*model.si-v*model.co,n};
   }
   // Normalized correlation with a coarse search followed by pixel and subpixel refinement.
-  function match(prev,next,w,h,p,r,target,quality,range){
+  function match(prev,next,w,h,p,r,target,quality,range,mask){
     const x=Math.round(p[0]),y=Math.round(p[1]);
-    r=Math.min(r,x,y,w-x-1,h-y-1);
+    if(!mask)r=Math.min(r,x,y,w-x-1,h-y-1);
     if(r<4)return null;
     const step=Math.max(1,Math.floor(r/(quality==="accurate"?10:6))), offsets=[],values=[];
     let mean=0,energy=0;
     for(let j=-r;j<=r;j+=step)for(let i=-r;i<=r;i+=step){
+      if(mask&&(x+i<0||y+j<0||x+i>=w||y+j>=h||!mask(x+i,y+j)))continue;
       offsets.push(j*w+i);const t=prev[(y+j)*w+x+i];values.push(t);mean+=t;
     }
-    const n=values.length;mean/=n;
+    const n=values.length;if(n<12)return null;mean/=n;
     for(let i=0;i<n;i++){values[i]-=mean;energy+=values[i]*values[i];}
     if(energy<n*6)return null;
+    function fits(a,b){
+      return a>=r&&b>=r&&a<w-r&&b<h-r;
+    }
     function score(a,b){
-      if(a<r||b<r||a>=w-r||b>=h-r)return -1;
+      if(!fits(a,b)){
+        if(!mask)return -1;
+        for(const offset of offsets){
+          const row=Math.floor((offset+x)/w),col=offset-row*w;
+          if(a+col<0||a+col>=w||b+row<0||b+row>=h)return -1;
+        }
+      }
       const base=b*w+a;let sum=0,sq=0,dot=0;
       for(let k=0;k<n;k++){const t=next[base+offsets[k]];sum+=t;sq+=t*t;dot+=values[k]*t;}
       return dot/Math.sqrt(Math.max(1,energy*(sq-sum*sum/n)));
@@ -70,7 +80,7 @@
     if(range>3&&high<.93){
       // Scan odd displacements too. A two-pixel stride misses fine, fast-moving details.
       const stride=Math.floor(n/48);
-      if(stride<2)search(cx,cy,range,1);
+      if(stride<2||mask&&!fits(cx,cy))search(cx,cy,range,1);
       else{
         // Screen wide searches with sparse normalized correlation.
         let count=0,total=0,power=0;
@@ -117,20 +127,25 @@
     }
     const gap=pass.gap, travel=gap<4?vel:[0,0];
     const predicted=add(center,travel);
-    const radius=quality==='accurate'?36:quality==='fast'?10:20;
-    const reach=radius+Math.min(gap,3)*Math.ceil(radius/2);
+    const radius=Math.max(1,Math.round(Number(last.reach)|| (quality==='accurate'?36:quality==='fast'?10:20)));
+    const reach=radius+(pass.recover===false?0:Math.min(gap,3)*Math.ceil(radius/2));
+    const flow=pass.flow;
+    const guided=flow&&Math.max(Math.abs(flow.x-predicted[0]),Math.abs(flow.y-predicted[1]))<=reach;
+    const guess=guided?[flow.x,flow.y]:predicted;
     function locate(source,from,to,r,range){
-      const t=match(source.image,next,w,h,from,r,to,quality,range);
+      const mask=last.region&&mode!=='corner'?(x,y)=>inside(last.region,source, last.r,x,y):null;
+      const t=match(source.image,next,w,h,from,r,to,quality,range,mask);
       if(!t||t.score<(gap ? .76 : .64))return null;
       // Reject a candidate that leads back to a different detail.
-      const back=match(next,source.image,w,h,t.p,r,from,quality,3);
+      const back=match(next,source.image,w,h,t.p,r,from,quality,3,mask?((x,y)=>mask(x-t.p[0]+from[0],y-t.p[1]+from[1])):null);
       return back&&distance(back.p,from)<1.5?t:null;
     }
     function anchored(from,original,to,r){
-      const hit=locate(pass.good,from,to,r,reach);
+      const range=guided?Math.min(5,reach):reach;
+      const hit=locate(pass.good,from,to,r,range);
       const local=hit&&hit.score>=.68?hit:null;
-      if(pass.good===pass.origin)return local;
-      const fixed=locate(pass.origin,original,local?local.p:to,r,local?3:reach);
+      if(pass.good===pass.origin||pass.recover===false)return local;
+      const fixed=locate(pass.origin,original,local?local.p:to,r,local?3:range);
       if(fixed&&fixed.score>=.78&&(!local||fixed.score>=local.score-.13))return fixed;
       return local;
     }
@@ -154,39 +169,48 @@
       if(!accepted)c=c.map(q=>add(q,travel));
       p=[0,1].map(i=>c.reduce((sum,q)=>sum+q[i],0)/4);
     }else{
-      const r=Math.round(last.r*s);
+      const z=last.region;
+      const bounds=z?(z.kind==='poly'?Math.max(...z.pts.map(([x,y])=>Math.hypot(x*z.x,y*z.y))):
+        z.kind==='ellipse'?Math.max(z.x,z.y):Math.max(Math.abs(Math.cos(a+z.angle))*z.x+Math.abs(Math.sin(a+z.angle))*z.y,Math.abs(Math.cos(a+z.angle))*z.y+Math.abs(Math.sin(a+z.angle))*z.x)):1;
+      const r=Math.max(4,Math.ceil(last.r*s*bounds));
       // Prefer the selected detail over a stationary border around it.
-      const inner=Math.max(6,Math.round(r*.65));
-      let t=anchored(pass.good.center,pass.origin.center,predicted,inner);
-      if(inner<r&&(!t||t.score<.8)){
-        const full=anchored(pass.good.center,pass.origin.center,predicted,r);
-        if(full&&(!t||full.score>t.score+.08))t=full;
-      }
-      if(t){p=t.p;accepted=true;weak=t.score<.75;}
-      if(mode==='similarity'){
-        // Fit the selected channels using patches inside the rotated target.
-        function estimate(src,at,angle,size,range){
-          const pairs=[],spacing=last.r*.56;
-          const patch=clamp(Math.round(last.r*src.s*.35),4,14);
-          for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
-            const grid=[i*spacing,j*spacing];
-            const from=add(src.center,transform(grid,src.a,src.s));
-            const offset=transform(grid,angle,size);
-            const hit=locate(src,from,add(at,offset),patch,range);
-            if(hit&&hit.score>=.7)pairs.push([offset,hit.p]);
+      const inner=last.region?r:Math.max(6,Math.round(r*.65));
+      let t=anchored(pass.good.center,pass.origin.center,guess,inner);
+      if(guided&&(!t||distance(t.p,guess)<2||t.score<.8)){
+        p=guess;accepted=true;
+        if(mode==='similarity'){a=pass.good.a+flow.a;s=pass.good.s*flow.s;}
+        if(t&&distance(t.p,p)<1.5&&t.score>.92)p=p.map((v,i)=>v*.75+t.p[i]*.25);
+      }else{
+        if(inner<r&&(!t||t.score<.8)){
+          const full=anchored(pass.good.center,pass.origin.center,predicted,r);
+          if(full&&(!t||full.score>t.score+.08))t=full;
+        }
+        if(t){p=t.p;accepted=true;weak=t.score<.75;}
+        if(mode==='similarity'){
+          // Fit the selected channels using patches inside the rotated target.
+          function estimate(src,at,angle,size,range){
+            const pairs=[],spacing=last.r*.56;
+            const patch=clamp(Math.round(last.r*src.s*.35),4,14);
+            for(let j=-1;j<=1;j++)for(let i=-1;i<=1;i++){
+              const grid=z?transform([i*spacing*z.x,j*spacing*z.y],z.angle,1):[i*spacing,j*spacing];
+              const from=add(src.center,transform(grid,src.a,src.s));
+              const offset=transform(grid,angle,size);
+              const hit=locate(src,from,add(at,offset),patch,range);
+              if(hit&&hit.score>=.7)pairs.push([offset,hit.p]);
+            }
+            const m=fit(pairs,channels);
+            if(!m||m.n<Math.max(4,pairs.length*.55)||Math.abs(m.a)>.55)return null;
+            return {p:[m.x,m.y],a:angle+m.a,s:size*m.s,n:m.n};
           }
-          const m=fit(pairs,channels);
-          if(!m||m.n<Math.max(4,pairs.length*.55)||Math.abs(m.a)>.55)return null;
-          return {p:[m.x,m.y],a:angle+m.a,s:size*m.s,n:m.n};
+          let model=estimate(pass.good,p,a,s,t?Math.min(radius,Math.ceil(r*.3)+3):reach);
+          if(model&&pass.good!==pass.origin){
+            const fixed=estimate(pass.origin,model.p,model.a,model.s,3);
+            if(fixed&&fixed.n>=6&&distance(fixed.p,model.p)<3)model=fixed;
+          }
+          if(model&&model.s>.05&&model.s<20){
+            p=model.p;a=model.a;s=model.s;weak=model.n<5;accepted=true;
+          }else weak=true;
         }
-        let model=estimate(pass.good,p,a,s,t?Math.min(radius,Math.ceil(r*.3)+3):reach);
-        if(model&&pass.good!==pass.origin){
-          const fixed=estimate(pass.origin,model.p,model.a,model.s,3);
-          if(fixed&&fixed.n>=6&&distance(fixed.p,model.p)<3)model=fixed;
-        }
-        if(model&&model.s>.05&&model.s<20){
-          p=model.p;a=model.a;s=model.s;weak=model.n<5;accepted=true;
-        }else weak=true;
       }
     }
     if(accepted){
@@ -198,12 +222,12 @@
       p=[clamp(p[0],0,w-1),clamp(p[1],0,h-1)];
     }
     const keepPosition=mode==='corner'||!channels||channels.position;
-    return {p:keepPosition?p:last.p,a,s,c,r:last.r,weak,
+    return {anchor:last.anchor,region:last.region,reach:last.reach,lost:!accepted,p:keepPosition?p:last.p,a,s,c,r:last.r,weak,
       searchCenter:p,vel:accepted?delta(p,center):travel};
   }
   function smooth(samples,ref){
     return samples.map((f,i)=>{
-      if(i===ref||!i||i===samples.length-1)return f;
+      if(i===ref||!i||i===samples.length-1||[samples[i-1],f,samples[i+1]].some(q=>q.untracked||q.lost))return f;
       const avg=get=>(get(samples[i-1])+2*get(f)+get(samples[i+1]))/4;
       return {...f,p:f.p.map((_,j)=>avg(q=>q.p[j])),a:avg(q=>q.a),s:avg(q=>q.s),
         c:f.c.map((pt,k)=>pt.map((_,j)=>avg(q=>q.c[k][j])))};
@@ -272,14 +296,19 @@
       const d=transform([q[0]*nw/w-motion.anchor[0],q[1]*nh/h-motion.anchor[1]],motion.rot*Math.PI/180,motion.scale/100);
       return d.map((v,i)=>v+motion.pos[i]);
     }
-    const origin=project(samples[ref].p),out=[];
+    function attached(f){
+      const offset=transform(f.anchor||[0,0],f.a,f.s);
+      return project(f.p.map((v,i)=>v+offset[i]));
+    }
+    const origin=attached(samples[ref]),out=[];
     for(let i=0;i<samples.length;i++){
+      if(samples[i].untracked||samples[i].halted)continue;
       const t=src.startSec+i/src.seq.fps;
       if(t<dst.startSec-1e-6||t>=dst.endSec-1e-6)continue;
       const f=samples[i],key={t:dst.inSec+Math.max(0,t-dst.startSec)};
       if(mode==='corner')key.c=warp(samples[ref].c.map(project),f.c.map(project),use,stabilize,zoom,dst);
       else{
-        const q=project(f.p),a=use.rotation?(stabilize?-f.a:f.a):0;
+        const q=attached(f),a=use.rotation?(stabilize?-f.a:f.a):0;
         const s=use.scale?(stabilize?zoom/f.s:f.s):1;
         const offset=transform(layer.pos.map((x,k)=>x-(stabilize?q:origin)[k]),a,s);
         key.pos=use.position?offset.map((v,k)=>v+(stabilize?origin:q)[k]):layer.pos.slice();
@@ -290,6 +319,19 @@
     if(!stride)return simplify(out,ref);
     return out.filter((o,j)=>j%stride===0||o.i===ref||j===out.length-1).map(o=>o.key);
   }
-  const api={advance,keys,fit,smooth};
+  function inside(region,src,r,x,y){
+    const [u,v]=transform([x-src.center[0],y-src.center[1]],-src.a-region.angle,1/(r*src.s));
+    const a=u/region.x,b=v/region.y;
+    if(region.kind==='ellipse')return a*a+b*b<=1;
+    if(region.kind==='rect')return Math.abs(a)<=1&&Math.abs(b)<=1;
+    let hit=false;
+    const pts=region.pts;
+    for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+      const [x1,y1]=pts[i],[x2,y2]=pts[j];
+      if((y1>b)!==(y2>b)&&a<(x2-x1)*(b-y1)/(y2-y1)+x1)hit=!hit;
+    }
+    return hit;
+  }
+  const api={inside,advance,keys,fit,smooth};
   if(scope)scope.Motion2D=api;else module.exports=api;
 })(typeof window==='undefined'?null:window);

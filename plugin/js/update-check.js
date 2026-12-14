@@ -9,6 +9,52 @@
   const crypto = req('crypto');
   const cp = req('child_process');
   const root = decodeURIComponent(window.__adobe_cep__.getSystemPath('extension').replace(/^file:\/\//i, '')).replace(/^\/([A-Za-z]:)/, '$1');
+  // A linked development checkout gets updates from disk, never from releases.
+  const roaming = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+  const localPath = path.join(roaming, 'Adobe', 'CEP', 'extensions', 'openTracker');
+  let linked = false;
+  try {
+    linked = fs.lstatSync(localPath).isSymbolicLink() &&
+      fs.realpathSync(localPath).toLowerCase() === fs.realpathSync(root).toLowerCase();
+  } catch (_) {}
+  if (linked) {
+    const brand = document.querySelector('.brand');
+    const label = brand.querySelector('.brand-name');
+    const watchers = [];
+    let pending = false, delay;
+    brand.title = 'Local build · Changes sync from ' + fs.realpathSync(root);
+    brand.setAttribute('aria-label', brand.title);
+    function reloadWhenSafe() {
+      clearTimeout(delay);
+      if (!pending) return;
+      if (document.hidden || !window.otCanReload || !window.otCanReload()) {
+        label.textContent = 'Reload pending';
+        brand.title = 'Local edits saved. Reopen the panel after finishing your work.';
+        return;
+      }
+      pending = false;
+      window.location.reload();
+    }
+    function changed(event, file) {
+      if (!file || !/\.(?:html|js|css|svg|png)$/i.test(String(file))) return;
+      pending = true;
+      clearTimeout(delay);
+      delay = setTimeout(reloadWhenSafe, 950);
+    }
+    for (const dir of ['', 'js', 'css', 'icons']) {
+      try {
+        const watcher = fs.watch(path.join(root,dir), {persistent:false}, changed);
+        watcher.on('error', () => watcher.close());
+        watchers.push(watcher);
+      } catch (_) {}
+    }
+    document.addEventListener('visibilitychange', reloadWhenSafe);
+    window.addEventListener('beforeunload', () => {
+      clearTimeout(delay);
+      watchers.forEach(w => w.close());
+    });
+    return;
+  }
   const manifest = fs.readFileSync(path.join(root, 'CSXS', 'manifest.xml'), 'utf8');
   const current = manifest.match(/ExtensionBundleVersion="([\d.]+)"/)[1];
   const api = 'https://api.github.com/repos/Ns345543/openTracker/releases/latest';
