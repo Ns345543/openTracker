@@ -1,4 +1,4 @@
-window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log}){
+window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log}){
 
   const $=id=>document.getElementById(id), cv=$('canvas2'),g=cv.getContext('2d');
   const types=[...document.querySelectorAll('#types2 button')];
@@ -104,10 +104,12 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     field.dispatchEvent(new Event('change'));
   };
   function controls(){
-    $('repair2').hidden=!results;
+    $('repair2').hidden=!count;
+    $('reviewTitle2').hidden=$('confidence2').hidden=$('reviewActions2').hidden=!results;
+    $('allFrames2').disabled=busy||(!lo&&hi===count-1);
     $('range2').textContent=(lo+1)+' – '+(hi+1);
     $('revert2').disabled=busy||!previous;
-    for(const id of ['in2','out2','both2','back2','forward2','direction2','stopLost2','smooth2'])$(id).disabled=busy;
+    for(const id of ['in2','out2','both2','back2','forward2','direction2','smooth2'])$(id).disabled=busy;
     $('region2').disabled=busy||mode==='corner';
     syncShape();
     const corner=mode==='corner';
@@ -134,8 +136,9 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     $('scrub2').hidden=!count;
     $('track2').textContent=selected.length===1?'Track '+selected[0].textContent.trim():
       selected.length?'Track selected properties':'Track';
+    if(results)$('track2').textContent='Track again';
     $('track2').disabled=busy||!count||!selected.length;
-    $('track2').hidden=!$('stop2').hidden;
+    $('track2').hidden=analyzing;
     $('paste2').disabled=busy||!results||!hasOutput;
     $('paste2').title=$('layers2').value==='selection'?'Paste motion onto overlapping clips selected in Premiere':'Paste motion onto the chosen overlay';
     $('stabilize2').disabled=busy||!results||!hasOutput;
@@ -144,7 +147,11 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     $('undo2').disabled=busy||!undo;
     $('weak2').hidden=!weak.length;
     $('weak2').textContent='Review uncertain frames ('+weak.length+')';
-    [...types,...['motion2','effect2','load2','frame2','prev2','next2','quality2','blur2','shutter2','zoom2','stride2','layers2','mode3','weak2'].map($)].forEach(b=>b.disabled=busy);
+    [...types,...['motion2','effect2','load2','frame2','prev2','next2','quality2','blur2','shutter2','zoom2','stride2','layers2','weak2'].map($)].forEach(b=>b.disabled=busy);
+    $('load2').disabled=busy&&!analyzing;
+    $('load2').title='Load the selected Premiere clip';
+    $('newTrack2').disabled=busy;
+    $('mode3').disabled=busy&&!loading&&!analyzing;
     if(loading){
       for(const field of [...types,$('quality2'),$('mode3')]){
         field.disabled=false;
@@ -159,7 +166,20 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       }
     });
   }
-  async function run(fn,cancel=false,selectedClip){
+  let queuedClip=false,jobNumber=0;
+  // Give CEP a paint before any worker startup or filesystem work. A hidden
+  // panel can throttle animation frames, so also allow the timer to release it.
+  function paint(){
+    return new Promise(resolve=>{
+      const timer=setTimeout(resolve,65);
+      requestAnimationFrame(()=>setTimeout(()=>{clearTimeout(timer);resolve();},0));
+    });
+  }
+  function cancelJob(){
+    stopped=true;
+    if(child)child.kill();
+  }
+  async function run(fn){
     if(busy)return;
     if(seekTarget!==null){
       pendingSeek=null;
@@ -168,11 +188,12 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       $('frame2').value=frame;
     }
     busy=true; loading=fn===load; stopped=false;drag=null;
-    $('stop2').hidden=!cancel;controls();
-    try{await fn(selectedClip);}
+    try{
+      controls();
+      await fn();
+    }
     catch(e){
-      if(stopped)message('Stopped.');
-      else{
+      if(!stopped){
         const fallback=loading?'Could not prepare the video preview. Try another video clip.':'Tracker 2D could not finish. Check the clip and try again.';
         const brief=window.otMediaErrors.brief(e.message,fallback);
         if(log&&brief!==e.message)log('Tracker 2D: '+e.message);
@@ -180,7 +201,11 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       }
     }
     finally{
-      child=null;busy=false;loading=false;$('stop2').hidden=true;$('progress2').hidden=true;controls();
+      child=null;busy=false;loading=false;$('progress2').hidden=true;controls();
+      if(queuedClip){
+        queuedClip=false;
+        run(load);
+      }
     }
   }
   function check(){if(stopped)throw Error('Stopped');}
@@ -188,7 +213,7 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     $('progress2').hidden=false;$('progress2').value=n/total;
   }
   async function host(name,...args){
-    const r=await evalHost(name+'('+args.map(v=>JSON.stringify(v)).join(',')+')',120000);
+    const r=await evalHost(name+'('+args.map(v=>JSON.stringify(v)).join(',')+')',name==='OT_getSelection'?8000:120000);
     if(!r||!r.ok)throw Error(r&&r.error||'Premiere could not complete this action.');
     return r;
   }
@@ -235,87 +260,92 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       if(onOutput&&child.stdout)child.stdout.on('data',onOutput);
     });
   }
-  const readDirectory=folder=>new Promise((resolve,reject)=>{
-    fs.readdir(folder,(error,files)=>error?reject(error):resolve(files));
-  });
-  async function clean(folder){
-    if(!folder||path.dirname(folder)!==os.tmpdir()||!path.basename(folder).startsWith('ot2-'))return;
-    try{
-      for(const f of await readDirectory(folder)){
-        if(/^(f\d+\.jpg|keys\.json|job\.json(?:\.out)?)$/.test(f)){
-          await new Promise(resolve=>fs.unlink(path.join(folder,f),resolve));
-        }
-      }
-      fs.rmdir(folder,()=>{});
-    }catch(_){}
+  let warming=null,previewJob=null;
+  const workflow=nodeReq&&nodeReq(path.join(extRoot(),'engine','workflow2.js'));
+  const settings=workflow&&workflow.profile();
+  function clean(folder){if(folder)workflow.release(folder);}
+  function stopPreview(){
+    for(const task of [warming,previewJob])if(task)task.kill();
+    warming=previewJob=null;
   }
-  function image(i,folder=dir){
+  // Generate only a small working set. Seek requests outside it use short
+  // batches, with the same frame-rate grid as the tracking worker.
+  function preparePreview(clip,probe,folder,i,n,warm=false){
+    const seek=Math.max(0,i-Math.ceil(clip.fps));
+    const filter='fps='+clip.fps+(seek?':start_time=0':'')+',trim=start_frame='+(i-seek)+
+      ',scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2';
+    const args=['-hide_banner','-loglevel','error','-y','-filter_threads','1','-threads',String(settings.threads),
+      '-ss',String((Number(clip.srcInSec)||0)+seek/clip.fps),'-i',clip.mediaPath,'-an','-vf',filter,
+      '-pix_fmt','yuvj420p','-threads','1','-q:v','3','-frames:v',String(n),'-start_number',String(i),
+      '-atomic_writing','1',path.join(folder,'f%d.jpg')];
+    if(!warm&&!i&&folder!==dir)return execute(probe.ffmpeg,args);
+    return new Promise((resolve,reject)=>{
+      const task=cp.execFile(probe.ffmpeg,args,{windowsHide:true},err=>{
+        if(warming===task)warming=null;
+        if(previewJob===task)previewJob=null;
+        if(err)reject(err);else resolve();
+      });
+      if(warm)warming=task;else previewJob=task;
+      try{os.setPriority(task.pid,settings.priority);}catch(_){}
+    });
+  }
+  async function image(i,folder=dir,live=false,reverse=false){
+    const file=path.join(folder,'f'+i+'.jpg');
+    if(!fs.existsSync(file)&&folder===dir){
+      if(live&&(warming||previewJob))return null;
+      if(warming){warming.kill();warming=null;}
+      // Read the upcoming frames in the direction of travel, including
+      // backward passes. Never block the worker on missing preview JPEGs.
+      const start=reverse?Math.max(0,i-31):i;
+      const n=reverse?i-start+1:Math.min(live?32:10,count-i);
+      await preparePreview(src,meta,folder,start,n,live);
+    }
     return new Promise((resolve,reject)=>{
       const img=new Image();
       img.onload=()=>resolve(img);
       img.onerror=()=>reject(Error('Cannot read preview frame '+(i+1)));
-      fs.readFile(path.join(folder,'f'+i+'.jpg'),'base64',(error,data)=>{
+      fs.readFile(file,'base64',(error,data)=>{
         if(error)reject(error);
         else img.src='data:image/jpeg;base64,'+data;
       });
     });
   }
-  function selectionKey(clip){
-    if(!clip||clip.none)return null;
-    return clip.identity2D||JSON.stringify([clip.track,clip.clip,clip.mediaPath,clip.startSec,clip.inSec,clip.durSec]);
-  }
   async function load(){
     if(!fs)throw Error('Open this panel inside Premiere Pro.');
+    if(!workflow)throw Error('Temporary tracking storage is unavailable. Reopen the panel and try again.');
     message('Reading the selected clip…');
-    const clip=await host('OT_getSelection',true);
+    const clip=await host('OT_getSelection',true,src&&src.identity2D||'');
     check();
     const issue=window.otMediaErrors.sourceIssue(clip);
     if(issue)throw Error(issue);
     if(!(clip.durSec>0&&clip.fps>0))throw Error('Select a video with a valid duration.');
     message('Preparing preview frames…');
+    await paint();check();
     const probe=JSON.parse(await execute(resolveNodeBin(),[path.join(extRoot(),'engine','cli.js'),'probe','--input',clip.mediaPath]));
     check();
-    const folder=fs.mkdtempSync(path.join(os.tmpdir(),'ot2-'));
+    const folder=workflow.temporary();
     try{
-      const max=Math.max(1,Math.round(clip.durSec*clip.fps));
-      const frameArgs=['-hide_banner','-loglevel','error','-y','-filter_threads','1','-threads','2',
-        '-ss',String(clip.srcInSec||0),'-i',clip.mediaPath,
-        '-an','-vf','fps='+clip.fps+',scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2',
-        '-pix_fmt','yuvj420p','-threads','1','-q:v','3'];
-      await execute(probe.ffmpeg,frameArgs.concat('-frames:v','1',path.join(folder,'f0.jpg')));
-      const first=await image(0,folder);check();
-      version++;clean(dir);dir=folder;src=clip;meta=probe;count=0;picture=first;frame=0;
+      const available=probe.duration>0?Math.max(0,probe.duration-(Number(clip.srcInSec)||0)):clip.durSec;
+      const max=Math.max(1,Math.round(Math.min(clip.durSec,available)*clip.fps));
+      await preparePreview(clip,probe,folder,0,1);
+      const first=await image(0,folder);
+      check();
+      if(max<2)throw Error('Select a longer video clip.');
+      stopPreview();
+      version++;clean(dir);dir=folder;src=clip;meta=probe;count=max;picture=first;frame=ref=0;
+      discard(undo);undo=null;
       setPasteTargets([]);
       cv.width=first.naturalWidth;cv.height=first.naturalHeight;
       $('source2').textContent=clip.name;$('source2').title=clip.name;
       cv.hidden=false;$('empty2').hidden=true;$('viewTools2').hidden=false;
+      $('frame2').max=count-1;
       grab=null;reset();setZoom(0);
-      message('Preparing frames. You can position the target and adjust settings now.');
-      $('progress2').value=0;
-      $('progress2').hidden=false;
-      let progressText='';
-      await execute(probe.ffmpeg,frameArgs.concat('-progress','pipe:1','-frames:v',String(max),'-start_number','0',path.join(folder,'f%d.jpg')),chunk=>{
-        if(stopped)return;
-        const lines=(progressText+chunk).split('\n');
-        progressText=lines.pop();
-        for(const line of lines){
-          const match=/^frame=\s*(\d+)/.exec(line);
-          if(match)$('progress2').value=Math.min(1,Number(match[1])/max);
-        }
-      });
-      check();
-      const n=(await readDirectory(folder)).filter(name=>/^f\d+\.jpg$/.test(name)).length;
-      check();
-      if(n<2)throw Error('This clip has fewer than two readable frames. Select a longer video clip.');
-      count=n;
-      $('frame2').max=n-1;
-      draw();
-      message('Choose a reference frame, then place your target.');
+      if(count>1)preparePreview(clip,probe,folder,1,Math.min(settings.warm,count-1),true).catch(()=>{});
     }finally{if(folder!==dir)clean(folder);}
   }
-  function invalidate(){editing=false;previous=null;lo=0;hi=count-1;results=null;weak=[];if(!loading)message('');controls();}
+  function invalidate(){editing=false;previous=null;results=null;weak=[];if(!loading)message('');controls();}
   function reset(){
-    invalidate();
+    lo=0;hi=count-1;invalidate();
     const w=cv.width,h=cv.height;
     shape={region:region(),p:[w/2,h/2],r:Math.max(8,Math.round(Math.min(w,h)*.095)),a:0,s:1,
       c:[[.3*w,.3*h],[.7*w,.3*h],[.7*w,.7*h],[.3*w,.7*h]]};
@@ -361,7 +391,7 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       g.beginPath();g.moveTo(-5*unit,0);g.lineTo(5*unit,0);g.moveTo(0,-5*unit);g.lineTo(0,5*unit);g.stroke();
     }
     g.restore();
-    if(results)confidence();
+    if(results&&!liveFrame)confidence();
   }
   async function seek(i){
     if(!count||busy)return;
@@ -500,6 +530,7 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     syncShape();
   };
   $('confidence2').onclick=e=>seek(Math.floor(count*e.offsetX/e.currentTarget.clientWidth));
+  $('allFrames2').onclick=()=>{lo=0;hi=count-1;controls();confidence();};
   $('in2').onclick=()=>{lo=frame;hi=Math.max(lo,hi);controls();confidence();};
   $('out2').onclick=()=>{hi=frame;lo=Math.min(lo,hi);controls();confidence();};
   function accept(list){
@@ -512,22 +543,27 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       if(frame<lo||frame>hi)return message('Move to a frame inside the range.',true);
       const copy=results.slice(),anchor=results[frame];
       const start=direction===1?frame:lo,end=direction===-1?frame:hi;
-      const seed={...anchor,vel:[0,0],reach:radius(),lost:false,weak:false,untracked:false,halted:false};
+      if(start===end)throw Error('Choose a frame with room to track in this direction.');
+      const seed={...anchor,searchCenter:null,vel:[0,0],reach:radius(),lost:false,weak:false,untracked:false,halted:false};
       copy[frame]=seed;
       await analyze(copy,seed,start,end,frame);
       check();if(!editing)previous=results;accept(copy);
       message('Updated frames '+(start+1)+'–'+(end+1)+'. Review before applying.');
-    },true);
+    });
   }
+  let analyzing=false;
   async function analyze(list,seed,start,end,pivot){
-    const job=path.join(dir,'job.json');
-    fs.writeFileSync(job,JSON.stringify({seed,start,end,pivot,mode,channels,quality:$('quality2').value,
-      stop:$('stopLost2').checked,recover:true,w:cv.width,h:cv.height,
+    const job=path.join(dir,'job-'+(++jobNumber)+'.json');
+    const payload={seed,start,end,pivot,mode,channels,quality:$('quality2').value,
+      recover:true,w:cv.width,h:cv.height,
       width:meta.width,height:meta.height,ffmpeg:meta.ffmpeg,input:src.mediaPath,
-      fps:src.fps,inSec:Number(src.srcInSec)||0}));
+      fps:src.fps,inSec:Number(src.srcInSec)||0};
     // Decode only the newest queued preview so the panel never builds a frame backlog.
-    let active=true,reading=false,queued=null,pending='';
+    let active=true,reading=false,queued=null,pending='',lastPreviewAt=0;
     async function preview(packet){
+      const now=Date.now();
+      if(now-lastPreviewAt<125)return;
+      lastPreviewAt=now;
       queued=packet;
       if(reading)return;
       reading=true;
@@ -535,26 +571,54 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
         while(active&&queued&&!stopped){
           const next=queued;queued=null;
           try{
-            const img=await image(next.i);
-            if(active&&!stopped){liveFrame={...next,img};draw();}
+            if(!$('screen2').classList.contains('active'))continue;
+            const img=await image(next.i,dir,true,next.i<pivot);
+            if(!img)continue;
+            if(active&&!stopped){liveFrame={...next,img};scheduleDraw();}
           }catch(_){/* A missing preview JPEG must not interrupt the source solve. */}
         }
       }finally{reading=false;}
     }
-    const meter=$('progress2'),stop=$('stop2'),strip=document.createElement('div');
+    const meter=$('progress2'),strip=document.createElement('div');
     strip.className='liveStrip2';
     $('stage2').after(strip);
-    strip.append(meter,stop);
-    progress(0,Math.max(1,end-start));
-    $('stage2').scrollIntoView({block:'nearest'});
+    const status=document.createElement('output');
+    status.className='eta2';
+    strip.append(status,meter);
+    const total=Math.max(1,end-start);
+    let started=Date.now(),lastDone=0,rate=0,lastTime=started,lastUiUpdate=0;
+    function update(n,force=false){
+      const now=Date.now();
+      if(!force&&now-lastUiUpdate<100)return;
+      lastUiUpdate=now;
+      progress(n,total);
+      if(n>lastDone&&lastDone){
+        const instant=(now-lastTime)/(n-lastDone);
+        rate=rate?rate*.8+instant*.2:instant;
+      }
+      lastDone=n;lastTime=now;
+      const seconds=Math.ceil((total-n)*rate/1000);
+      const eta=seconds>0&&now-started>600?(seconds>=60?Math.floor(seconds/60)+'m ':'')+(seconds%60)+'s left':'';
+      status.textContent=Math.round(100*n/total)+'%'+(eta?'  ~'+eta:'');
+      $('mode2').textContent='2D '+Math.round(100*n/total)+'%';
+    }
+    analyzing=true;controls();update(0,true);
+    status.textContent='Starting...';
+    meter.removeAttribute('value');
     try{
+      strip.scrollIntoView({block:'nearest'});
+      await paint();check();
+      await fs.promises.writeFile(job,JSON.stringify(payload));
+      check();
       await new Promise((resolve,reject)=>{
         // Stream stdout instead of buffering the entire preview in execFile.
         const proc=child=cp.spawn(resolveNodeBin(),[path.join(extRoot(),'engine','track2d.js'),job],{windowsHide:true});
         let error='';
         proc.stderr.on('data',chunk=>{error=(error+chunk).slice(-4096);});
         proc.on('error',reject);
-        proc.on('close',code=>code===0?resolve():reject(Error(error||'Tracking process stopped.')));
+        const finish=code=>code===0?resolve():reject(Error(error||'Tracking process stopped.'));
+        proc.on('close',finish);
+        proc.on('exit',finish);
         proc.stdout.on('data',chunk=>{
           if(!active||stopped)return;
           const lines=(pending+chunk).split('\n');pending=lines.pop();
@@ -562,22 +626,36 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
             if(!line.startsWith('{'))continue;
             let packet;
             try{packet=JSON.parse(line);}catch(_){continue;}
+            if(packet.complete){
+              resolve();
+              return;
+            }
+            if(packet.batch){
+              status.textContent='Reading '+packet.buffered+' / '+packet.batch;
+              continue;
+            }
             if(!packet.q||!Number.isInteger(packet.i))continue;
-            progress(packet.done,Math.max(1,end-start));
+            update(packet.done);
+            status.title=packet.decoder+' video decoding';
             preview(packet);
           }
         });
       });
+      check();
+      update(total,true);
+      const data=JSON.parse(await fs.promises.readFile(job+'.out','utf8'));
+      check();
+      for(const i of Object.keys(data)){
+        const q=data[i];
+        if(![...q.p,q.s,q.a].every(Number.isFinite))throw Error('Invalid tracking coordinates.');
+        list[i]=q;
+      }
     }finally{
+      for(const file of [job,job+'.out'])fs.unlink(file,()=>{});
+      analyzing=false;
+      $('mode2').textContent='Tracker 2D';
       active=false;queued=null;liveFrame=null;child=null;
-      $('track2').after(stop,meter);strip.remove();draw();
-    }
-    check();
-    const data=JSON.parse(fs.readFileSync(job+'.out','utf8'));
-    for(const i of Object.keys(data)){
-      const q=data[i];
-      if(![...q.p,q.s,q.a].every(Number.isFinite))throw Error('Invalid tracking coordinates.');
-      list[i]=q;
+      $('track2').after(meter);strip.remove();draw();
     }
   }
   function rebase(q){
@@ -586,6 +664,7 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
       searchCenter:null,r:q.r*q.s,s:1,a:0,vel:[0,0],weak:false};
   }
   async function track(){
+    if(frame<lo||frame>hi)throw Error('Move the playhead inside the selected range.');
     const saved=results&&{results,ref,weak,previous,lo,hi,editing};
     if(results){
       const q=results[frame];
@@ -594,11 +673,11 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     }
     invalidate();version++;ref=frame;
     const pivot=frame,first=picture,list=new Array(count);
-    hi=count-1;shape={...shape,reach:radius(),lost:false,weak:false,untracked:false,halted:false};list[ref]=shape;
+    shape={...shape,reach:radius(),lost:false,weak:false,untracked:false,halted:false};list[ref]=shape;
     message('Tracking from frame '+(ref+1)+'…');
     try{
       const direction=$('direction2').value;
-      const start=direction==='forward'?ref:0,end=direction==='back'?ref:count-1;
+      const start=direction==='forward'?ref:lo,end=direction==='back'?ref:hi;
       if(start===end)throw Error('Choose a different direction or reference frame.');
       await analyze(list,shape,start,end,ref);
       let tracked=1;
@@ -716,7 +795,13 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     if(!fs.existsSync(snap)||!fs.statSync(snap).size)throw Error('Unable to save an undo snapshot.');
     return {snap,item,payload};
   }
-  $('load2').onclick=()=>run(load,true);
+  $('load2').onclick=()=>{
+    if(analyzing){queuedClip=true;cancelJob();return;}
+    run(load);
+  };
+  $('newTrack2').onclick=()=>{
+    if(!busy&&picture){reset();controls();}
+  };
   $('layers2').beforeOpen=async()=>{
     if(busy||!src)return false;
     try{return await refresh();}
@@ -724,13 +809,17 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
   };
   $('layers2').onchange=controls;
   $('quality2').onchange=()=>{scheduleDraw();if(results)message('Track again to use the new quality setting.');};
-  $('frame2').oninput=e=>seek(Number(e.target.value));
+  let scrubPending=false;
+  $('frame2').oninput=()=>{
+    if(scrubPending)return;
+    scrubPending=true;
+    requestAnimationFrame(()=>{scrubPending=false;seek(Number($('frame2').value));});
+  };
   $('prev2').onclick=()=>seek((seekTarget===null?frame:seekTarget)-1);
   $('next2').onclick=()=>seek((seekTarget===null?frame:seekTarget)+1);
 
-  $('track2').onclick=()=>run(track,true);
+  $('track2').onclick=()=>run(track);
   $('weak2').onclick=()=>seek(weak.find(i=>i>frame)||weak[0]);
-  $('stop2').onclick=()=>{stopped=true;if(child)child.kill();};
   $('blur2').onchange=()=>{$('shutterRow2').hidden=!$('blur2').checked;};
   $('shutter2').onchange=(event)=>{
     const field=event.currentTarget;
@@ -767,12 +856,12 @@ window.initTracker2D=function({fs,path,os,cp,evalHost,extRoot,resolveNodeBin,log
     mode=next;
     controls();draw();
   });
-  window.addEventListener('beforeunload',()=>{if(child)child.kill();discard(undo);clean(dir);});
+  window.addEventListener('beforeunload',()=>{stopPreview();if(child)child.kill();});
   for(const id of Object.values(outputFields))$(id).onchange=controls;
   if(prefs.get('quality2')==='smooth'){
     prefs.set('quality2','balanced');prefs.set('smooth2',true);
   }
-  prefs.bindFields(['direction2','stopLost2','smooth2','region2','quality2','blur2','shutter2','zoom2','stride2',...Object.values(outputFields)]);
+  prefs.bindFields(['direction2','smooth2','region2','quality2','blur2','shutter2','zoom2','stride2',...Object.values(outputFields)]);
   $('zoomValue2').textContent=$('zoom2').value+'%';
-  controls();return {busy:()=>busy&&!loading,hasWork:()=>!!(src||busy||undo||results||drag)};
+  controls();return {busy:()=>busy&&!loading&&!analyzing,hasWork:()=>!!(src||busy||undo||results||drag)};
 };

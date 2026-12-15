@@ -10,8 +10,8 @@
   <link rel="stylesheet" href="./css/pickers.css">
   <link rel="stylesheet" href="./css/monochrome.css?v=5">
   <link rel="stylesheet" href="./css/motion.css?v=4">
-  <link rel="stylesheet" href="./css/studio2.css">
-  <link rel="stylesheet" href="./css/studio3.css">
+  <link rel="stylesheet" href="./css/studio2.css?v=16">
+  <link rel="stylesheet" href="./css/studio3.css?v=2">
 </head>
 <body data-theme="dark" data-power="css">
   <div id="app">
@@ -87,25 +87,24 @@
               </select>
 </div></div>
 <div class="optionsRow">
-<label><input type="checkbox" id="stopLost2"> Stop on loss</label>
 <label><input type="checkbox" id="smooth2"> Smooth</label>
 </div>
             <button class="lg-btn-primary w-full mt-8" id="track2" title="Track from the current frame in the chosen direction" disabled>Track Position</button>
-            <button class="lg-btn-secondary w-full mt-8" id="stop2" hidden>Stop</button>
             <progress id="progress2" hidden max="1"></progress>
-            <section id="repair2" aria-label="Review motion" hidden>
-              <div class="reviewTitle">Review motion
+            <section id="repair2" aria-label="Tracking range and review" hidden>
+              <div class="reviewTitle" id="reviewTitle2"><button type="button" class="chip" id="newTrack2" title="Start with a new target on this clip">New track</button>
                 <button id="revert2" class="chip" title="Undo the last correction" aria-label="Undo correction">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4 3 10l6 6M3 10h11a6 6 0 0 1 6 6v3"/></svg>Undo
                 </button>
               </div>
               <canvas id="confidence2" width="720" height="18" title="Click to review a frame. Green means tracked, amber means uncertain and red means lost."></canvas>
               <div class="reviewRange">
+                <button class="chip" id="allFrames2" title="Reset to the entire clip">Full clip</button>
                 <button class="chip" id="in2" title="Start the range at the current frame">Set start</button>
                 <output id="range2" aria-label="Selected frames"></output>
                 <button class="chip" id="out2" title="End the range at the current frame">Set end</button>
               </div>
-              <div class="reviewActions" role="group" aria-label="Retrack from the corrected target">
+              <div class="reviewActions" id="reviewActions2" role="group" aria-label="Retrack from the corrected target">
                 <button class="chip" id="back2" title="Retrack to the start" aria-label="Retrack backward">← Back</button>
                 <button class="chip" id="both2" title="Move the target, then retrack the selected range in both directions">Retrack</button>
                 <button class="chip" id="forward2" title="Retrack to the end" aria-label="Retrack forward">Forward →</button>
@@ -222,10 +221,6 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M3 12h3m12 0h3M12 3v3m0 12v3"/></svg>
           <span>Track 3D Camera</span>
         </button>
-        <div id="cacheHint" class="note ok" hidden>
-          <span>Previous tracking available.</span>
-          <button type="button" id="btnReanalyse" class="link-btn">Re-analyse clip</button>
-        </div>
       </div>
     </main>
 
@@ -253,7 +248,6 @@
           <span id="wEta">Estimating time…</span>
           <span class="timeGroup">Elapsed <span id="wTime">0s</span></span>
         </div>
-        <button type="button" id="btnCancel" class="lg-btn-secondary mt-8"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6h12v12H6Z"/></svg>Stop Analysis</button>
       </section>
     </main>
 
@@ -448,6 +442,11 @@
           <details class="lg-surface panel-card compact" id="advPanel">
             <summary class="card-title clickable"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>Advanced settings</summary>
             <div class="tune-body mt-8">
+              <section id="solveQuality3" aria-label="Camera solve" role="status" hidden>
+                <div><strong>Camera solve</strong><span id="solveError3"></span></div>
+                <div><span id="solveGrade3"></span><span id="solvePoints3"></span></div>
+                <p id="solveTip3" hidden></p>
+              </section>
               <div class="row-between">
                 <span class="sublabel">Placement framing</span>
                 <select id="placeMode" class="lg-select sm" aria-label="Placement framing">
@@ -548,12 +547,12 @@
   <script src="./engine/attach.js"></script>
   <script src="./js/logic.js"></script>
   <script src="./js/tour.js"></script>
-  <script src="./js/motion2d.js?v=4"></script>
+  <script src="./js/motion2d.js?v=6"></script>
   <script src="./js/preferences.js"></script>
   <script src="./js/media-errors.js?v=5"></script>
   <script src="./js/update-check.js?v=6"></script>
-  <script src="./js/tracker2d.js?v=23"></script>
-  <script src="./js/panel.js?v=12"></script>
+  <script src="./js/tracker2d.js?v=27"></script>
+  <script src="./js/panel.js?v=15"></script>
   <script src="./js/pickers.js?v=2"></script>
 </body>
 </html>

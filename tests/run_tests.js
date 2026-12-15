@@ -80,6 +80,20 @@ test('linalg: solveDense and bandedCholeskySolve agree on SPD systems', () => {
   for (let i = 0; i < n; i++) approx(xBand[i], xDense[i], 1e-9, `x[${i}]`);
 });
 
+test('Camera quality: track weighting, thresholds, missing data and rotation-only fallback', () => {
+  const measure = (err) => logic.solveQuality({ok:true,points:[{err,nObs:3}]});
+  const mixed = logic.solveQuality({ok:true,points:[{err:1,nObs:2},{err:3,nObs:6}]});
+  assert(Math.abs(mixed.error - Math.sqrt(7)) < 1e-10);
+  assert.strictEqual(mixed.count,2);
+  assert(mixed.tip);
+  assert.deepStrictEqual([.49,.5,1,2,2.01].map(e=>measure(e).grade),['Excellent','Good','Fair','Fair','Poor']);
+  assert.strictEqual(measure(null).error,null);
+  assert.strictEqual(logic.solveQuality({ok:true,nodal:true,points:[{err:0,nObs:5}]}).error,null);
+  const external = logic.solveQuality({ok:true,solver:'colmap',points:[{}],stats:{rms:.73}});
+  assert.strictEqual(external.metric,'Mean');
+  assert.strictEqual(external.error,.73);
+});
+
 test('sfm + ba: synthetic 3D scene recovery and bundle adjustment', () => {
   const W = 960, H = 540, f = 800, cx = W / 2, cy = H / 2;
   const nFrames = 18;
@@ -120,6 +134,18 @@ test('sfm + ba: synthetic 3D scene recovery and bundle adjustment', () => {
   assert.strictEqual(solve.ok, true, 'solveFast should succeed');
   assert(!solve.nodal, 'synthetic translation clip should not fall back to nodal');
   assert(solve.points.length >= 35, `expected >=35 points, got ${solve.points.length}`);
+  // Independently project the final scene against the original measured positions.
+  let sumSq = 0, samples = 0;
+  for (const point of solve.points) {
+    const track = tracks.find(t=>t.id===point.id);
+    for (let frame=0; frame<nFrames; frame++) {
+      const pr = projectPoint(solve.cams[frame],point.p,solve.f,solve.cx,solve.cy,solve.k1);
+      if (!pr) continue;
+      sumSq += (pr.u-track.pts[2*frame])**2 + (pr.v-track.pts[2*frame+1])**2;
+      samples++;
+    }
+  }
+  assert(Math.abs(logic.solveQuality(solve).error-Math.sqrt(sumSq/samples))<1e-8);
   assert(solve.stats.rms < 0.75, `expected RMS < 0.75 px, got ${solve.stats.rms}`);
   assert(
     solve.points.every((pt) => pt.a === 0 && pt.b === nFrames - 1),
@@ -216,6 +242,17 @@ test('host.jsx: ES3 syntax & JSON helper execute cleanly inside isolated VM', ()
   const selLinked = JSON.parse(sandbox.OT_getSelection(false));
   assert.strictEqual(selLinked.none, false, 'linked sel[1] video should be detected');
   assert.strictEqual(selLinked.name, 'SceneA.mp4');
+
+  // Load Clip must prefer the newly selected item over the prior source.
+  const clips=seqObj.videoTracks[0].clips;
+  clips.numItems=2;
+  clips[1]={...vidClip,nodeId:'vid-2',isSelected:()=>true};
+  vidClip.isSelected=()=>true;
+  assert.equal(JSON.parse(sandbox.OT_getSelection(true,selLinked.identity2D)).clip,1);
+  assert.equal(JSON.parse(sandbox.OT_getSelection(true)).clip,0);
+  clips.numItems=1;
+  assert.equal(JSON.parse(sandbox.OT_getSelection(true,selLinked.identity2D)).clip,0);
+  vidClip.isSelected=()=>false;
 
   // Playhead fallback only when allowPlayhead=true
   seqObj.getSelection = () => [];
@@ -440,6 +477,7 @@ test('E2E CLI pipeline: FFmpeg synthetic parallax clip -> analyze -> resolve -> 
         '--input', mp4Path,
         '--width', '480',
         '--features', '250',
+        '--duration','1',
         '--out', solvePath,
         '--previews', prevDir,
       ],
@@ -453,8 +491,15 @@ test('E2E CLI pipeline: FFmpeg synthetic parallax clip -> analyze -> resolve -> 
 
     const solveData = JSON.parse(fs.readFileSync(solvePath, 'utf8'));
     assert.strictEqual(solveData.ok, true, 'analyze solve ok');
+    assert.strictEqual(fs.readdirSync(prevDir).filter(n=>n.endsWith('.jpg')).length,solveData.frames,'preview range must match the solve');
     assert(solveData.frames >= 20, `expected >=20 frames, got ${solveData.frames}`);
     assert(runAn.stdout.includes('"pts":['), 'cli analyze should stream live tracked pts during progress');
+
+    const stages = runAn.stdout.trim().split('\n').map(line=>JSON.parse(line)).filter(m=>m.stage);
+    const solving = stages.filter(m=>m.stage==='solve');
+    assert(solving.some(m=>m.pct>60 && m.pct<98 && m.msg), 'missing camera progress after final frame');
+    assert(stages.every((m,i)=>!i || m.pct>=stages[i-1].pct), 'progress regressed');
+    assert.strictEqual(stages[stages.length-1].pct,100);
 
     // Run resolve with ignore polygon
     const ignPath = path.join(tmpDir, 'ignore.json');
@@ -542,6 +587,37 @@ test('Tracker 2D: recover after blank frames without learning the obstruction',(
     }
   }
 });
+test('Tracker 2D: fast motion, six hidden frames and a nearby duplicate in both directions',()=>{
+  const w=440,h=140;
+  for(const direction of [1,-1]){
+    const pass={};
+    let prev,last={p:[direction===1?45:395,65],r:11,reach:20,a:0,s:1,c:[],
+      region:{kind:'rect',x:1,y:1,angle:0}};
+    for(let i=0;i<=17;i++){
+      const x=(direction===1?45:395)+direction*(i<4?i*10:40+(i-4)*17);
+      const hidden=i>=9&&i<15;
+      const next=new Uint8Array(w*h).fill(93);
+      function tile(cx,cy){
+        let seed=71;
+        for(let y=-11;y<=11;y++)for(let dx=-11;dx<=11;dx++){
+          seed=Math.imul(1664525,seed)+1013904223;
+          next[(cy+y)*w+cx+dx]=seed>>>24;
+        }
+      }
+      if(!hidden)tile(x,65);
+      if(i>=9)tile(x,102);
+      if(i){
+        // Simulate coherent but unrelated foreground flow during the obstruction.
+        pass.flow=hidden?{x:x+2,y:65,appearance:.03,n:10,a:0,s:1}:null;
+        last=motion2.advance(prev,next,w,h,last,'point','balanced',{position:true},pass);
+        assert.strictEqual(last.lost,hidden,'loss flag at '+i);
+        assert(Math.hypot(last.p[0]-x,last.p[1]-65)<2,'wrong target at '+i+' '+last.p);
+      }
+      prev=next;
+    }
+  }
+});
+
 test('Tracker 2D: rotation and scale consensus rejects outliers',()=>{
   const samples=[[-12,4],[10,-4],[13,19],[-15,20]].map(([x,y])=>[[x,y],[40+1.1*x-.2*y,30+.2*x+1.1*y]]);
   samples.push([[4,3],[108,42]]);

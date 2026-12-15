@@ -105,7 +105,7 @@ function applyIgnore(tracks, ignores) {
   });
 }
 
-function solveWorker(tracksPrefix, k1, fov, outPath, keepShort = true) {
+function solveWorker(tracksPrefix, k1, fov, outPath, onStep) {
   return new Promise((resolve, reject) => {
     const args = [
       __filename,
@@ -115,14 +115,25 @@ function solveWorker(tracksPrefix, k1, fov, outPath, keepShort = true) {
       '--fov', String(fov || 60),
       '--out', outPath,
     ];
-    if (!keepShort) args.push('--strict');
+
     const child = spawn(process.execPath, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
     let err = '';
-    child.stdout.on('data', (d) => { out += d; });
+    let pending = '';
+    child.stdout.on('data', (d) => {
+      const lines = (pending + d).split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch (_) { continue; }
+        if (msg.progress != null) onStep(msg.progress);
+        else out = line;
+      }
+    });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', reject);
     child.on('close', (code) => {
@@ -142,13 +153,35 @@ function solveWorker(tracksPrefix, k1, fov, outPath, keepShort = true) {
 
 async function runLensSearch(tracksPrefix, data, fov, tmpPrefix, onProgress) {
   const coarseGrid = [0, 0.15, 0.3, 0.45];
-  let completed = 0;
-  const coarseRes = await Promise.all(coarseGrid.map(async (k1, i) => {
-    const result = await solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.c${i}.json`).catch(() => null);
-    completed++;
-    if (onProgress) onProgress(0.55 + 0.25 * (completed / coarseGrid.length), 'Testing lens distortion');
-    return result;
-  }));
+  // Aggregate actual progress from every candidate, including long refinement passes.
+  async function candidates(grid, prefix, start, span, label) {
+    const fractions = grid.map(() => 0);
+    let last = -1;
+    const limit=Math.min(grid.length,require('./workflow2').profile().threads);
+    const results=new Array(grid.length);
+    async function solveOne(k1,i){
+      const update = p => {
+        fractions[i] = p;
+        const value = start + span * fractions.reduce((a,b)=>a+b,0)/grid.length;
+        if (onProgress && Math.floor(value*100) > last) {
+          last = Math.floor(value*100);
+          onProgress(value, label);
+        }
+      };
+      const result = await solveWorker(tracksPrefix,k1,fov, `${tmpPrefix}.${prefix}${i}.json`,update).catch(()=>null);
+      update(1);
+      return result;
+    }
+    let index=0;
+    await Promise.all(Array.from({length:limit},async()=>{
+      while(index<grid.length){
+        const i=index++;
+        results[i]=await solveOne(grid[i],i);
+      }
+    }));
+    return results;
+  }
+  const coarseRes = await candidates(coarseGrid, 'c', 0, .62, 'Testing lens distortion');
   let best = null;
   for (let i = 0; i < coarseRes.length; i++) {
     const r = coarseRes[i];
@@ -161,18 +194,12 @@ async function runLensSearch(tracksPrefix, data, fov, tmpPrefix, onProgress) {
       frames: data.frames,
       fov,
       k1: 0,
+      onProgress: (p,msg) => onProgress && onProgress(.62+.38*p,msg),
     });
   }
 
   const fineGrid = [best.k1 - 0.075, best.k1 + 0.075].filter((v) => v >= -0.2 && v <= 0.8);
-  completed = 0;
-  if (onProgress) onProgress(0.81, 'Refining lens distortion');
-  const fineRes = await Promise.all(fineGrid.map(async (k1, i) => {
-    const result = await solveWorker(tracksPrefix, k1, fov, `${tmpPrefix}.f${i}.json`).catch(() => null);
-    completed++;
-    if (onProgress) onProgress(0.81 + 0.12 * (completed / Math.max(1, fineGrid.length)), 'Refining lens distortion');
-    return result;
-  }));
+  const fineRes = await candidates(fineGrid, 'f', .62, .38, 'Refining lens distortion');
   let bestFile = best.outPath;
   for (const r of fineRes) {
     if (r && r.ok && r.consistency > best.consistency) {
@@ -252,6 +279,7 @@ async function cmdAnalyze(flags) {
     }
   );
 
+  emit({stage:'solve',pct:56,msg:'Preparing tracked features'});
   const tracks = tracker ? tracker.finish(true) : [];
   if (tracker) tracker.dispose();
 
@@ -282,12 +310,13 @@ async function cmdAnalyze(flags) {
       frames: decInfo.frames,
       fov,
       k1: 0,
-      onProgress: (p) => {
-        emit({ stage: 'solve', pct: Math.round(60 + p * 35) });
+      onProgress: (p,msg) => {
+        emit({ stage: 'solve', msg, pct: Math.round(60 + p * 35) });
       },
     });
   }
 
+  emit({stage:'solve',pct:98,msg:'Saving camera solution'});
   solve.fps = decInfo.fps;
   solve.srcWidth = decInfo.srcWidth;
   solve.srcHeight = decInfo.srcHeight;
@@ -329,8 +358,9 @@ async function cmdResolve(flags) {
     frames: data.frames,
     fov,
     k1,
-    onProgress: (p) => emit({ stage: 'solve', pct: Math.round(20 + p * 75) }),
+    onProgress: (p,msg) => emit({ stage: 'solve', msg, pct: Math.round(20 + p * 75) }),
   });
+  if (!solve.ok) throw Error(solve.error || 'Could not re-solve camera');
   solve.fps = data.fps;
   solve.srcWidth = data.srcWidth;
   solve.srcHeight = data.srcHeight;
@@ -357,6 +387,7 @@ async function cmdSolveK1(flags) {
     frames: data.frames,
     fov,
     k1,
+    onProgress: progress => emit({progress}),
   });
   fs.writeFileSync(outPath, JSON.stringify(solve));
   emit({
@@ -544,6 +575,9 @@ async function cmdThumb(flags) {
 
 async function main() {
   const { cmd, flags } = parseArgs(process.argv.slice(2));
+  if(['analyze','resolve','solve-k1'].includes(cmd)){
+    try{require('os').setPriority(0,require('./workflow2').profile().priority);}catch(_){}
+  }
   if (cmd === 'probe') return cmdProbe(flags);
   if (cmd === 'thumb') return cmdThumb(flags);
   if (cmd === 'analyze') return cmdAnalyze(flags);

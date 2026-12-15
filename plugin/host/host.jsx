@@ -175,14 +175,21 @@ function OT_innerSource(projItem, depth) {
 function OT_identity2D(seq, cl) {
   return [seq.sequenceID, cl.nodeId, cl.projectItem ? cl.projectItem.nodeId : '', cl.start.ticks || cl.start.seconds, cl.end.ticks || cl.end.seconds, cl.inPoint ? (cl.inPoint.ticks || cl.inPoint.seconds) : 0].join('|');
 }
-function OT_getSelection(allowPlayhead) {
+function OT_getSelection(allowPlayhead, previousIdentity) {
   var seq = app.project ? app.project.activeSequence : null;
   if (!seq) return OT_res({ ok: true, none: true, error: 'Open a sequence in Premiere Pro.' });
 
   var sel = seq.getSelection ? seq.getSelection() : [];
   var si = OT_seqInfo(seq);
 
-  var found = null;
+  var found = null, previous = null;
+  // Load Clip can be clicked with the old source still selected.
+  // Prefer another selected timeline instance, even if it uses the same media.
+  function selectedVideo(track,index,item) {
+    var candidate = {track:track,clip:index,item:item};
+    if (previousIdentity && OT_identity2D(seq,item) === previousIdentity) previous = candidate;
+    else found = candidate;
+  }
   // Pass 1: native TrackItem.isSelected() across all video tracks
   for (var t = 0; t < seq.videoTracks.numTracks && !found; t++) {
     var vt = seq.videoTracks[t];
@@ -190,8 +197,8 @@ function OT_getSelection(allowPlayhead) {
       var cl = vt.clips[c];
       try {
         if (cl.isSelected && cl.isSelected()) {
-          found = { track: t, clip: c, item: cl };
-          break;
+          selectedVideo(t,c,cl);
+          if (found) break;
         }
       } catch (eSel) {}
     }
@@ -208,11 +215,11 @@ function OT_getSelection(allowPlayhead) {
           if (!sItem) continue;
           try {
             if (cl2 === sItem || (cl2.nodeId && sItem.nodeId && cl2.nodeId === sItem.nodeId)) {
-              found = { track: t2, clip: c2, item: cl2 };
+              selectedVideo(t2,c2,cl2);
               break;
             }
             if (sItem.start && cl2.start && Math.abs(cl2.start.seconds - sItem.start.seconds) < 0.01 && cl2.name === sItem.name) {
-              found = { track: t2, clip: c2, item: cl2 };
+              selectedVideo(t2,c2,cl2);
               break;
             }
           } catch (eId) {}
@@ -221,6 +228,7 @@ function OT_getSelection(allowPlayhead) {
     }
   }
 
+  if (!found) found = previous;
   // Pass 3: optional playhead fallback when user explicitly clicks Load Clip / Refresh
   var fromPlayhead = false;
   if (!found && allowPlayhead && seq.getPlayerPosition) {

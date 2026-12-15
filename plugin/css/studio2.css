@@ -76,7 +76,6 @@
 
 #screen2 .liveStrip2 {display:flex;align-items:center;gap:10px;margin-top:8px}
 #screen2 .liveStrip2 #progress2 {flex:1;min-width:0;margin:0}
-#app #screen2 .liveStrip2 #stop2 {width:auto;min-width:70px;margin:0;min-height:30px}
 
 #screen2 .settingsGrid {margin-top:12px}
 
@@ -91,3 +90,11 @@
 #app #repair2 #both2 {background:var(--text-primary);color:var(--bg-root);font-weight:600}
 #app #repair2 #both2:hover:enabled {background:var(--accent-hover)}
 @media(max-width:345px){#app #repair2 .reviewActions .chip {font-size:11px}}
+
+#app #repair2 .reviewRange {grid-template-columns:1fr 1.3fr 1fr}
+#app #repair2 #allFrames2 {grid-row:2;grid-column:1/-1;min-height:23px}
+#app #repair2 #allFrames2:disabled {display:none}
+#app #repair2 [hidden] {display:none!important}
+#app #screen2 .liveStrip2 {display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:5px}
+#app #screen2 .liveStrip2 #progress2 {grid-column:1/-1;grid-row:2;height:5px}
+#app #screen2 .liveStrip2 .eta2 {font-size:12px;font-variant-numeric:tabular-nums}

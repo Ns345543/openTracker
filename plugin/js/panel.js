@@ -8,7 +8,6 @@
   const fs = nodeReq ? nodeReq('fs') : null;
   const path = nodeReq ? nodeReq('path') : null;
   const os = nodeReq ? nodeReq('os') : null;
-  const crypto = nodeReq ? nodeReq('crypto') : null;
   const cp = nodeReq ? nodeReq('child_process') : null;
 
   function extRoot() {
@@ -36,6 +35,8 @@
   const OtAttach = window.OtAttach || (nodeReq && path ? nodeReq(path.join(extRoot(), 'engine', 'attach.js')) : null);
   const OtLogic = window.OtLogic || (nodeReq && path ? nodeReq(path.join(extRoot(), 'js', 'logic.js')) : null);
   const OtTour = window.OtTour;
+  const workspaces = nodeReq && path ? nodeReq(path.join(extRoot(), 'engine', 'workflow2.js')) : null;
+  if (workspaces) workspaces.cleanupStale().catch(() => {});
 
   function $(id) {
     return document.getElementById(id);
@@ -50,17 +51,6 @@
     if (logs.length > 400) logs.shift();
     const pre = $('diagLog');
     if (pre) pre.textContent = logs.join('\n');
-  }
-
-  function appDataCacheRoot() {
-    if (!os || !path) return null;
-    if (process.platform === 'win32') {
-      return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'openTracker', 'cache');
-    }
-    if (process.platform === 'darwin') {
-      return path.join(os.homedir(), 'Library', 'Caches', 'openTracker');
-    }
-    return path.join(os.homedir(), '.cache', 'openTracker');
   }
 
   function resolveNodeBin() {
@@ -171,8 +161,8 @@
     hoverGiz: null,
     hoverPreview: null,
     hoverTarget: null,
-    skipAutoCacheKey: null,
     thumbKey: null,
+    thumbDir: null,
   };
 
   function layerKey(l) {
@@ -195,6 +185,7 @@
         el.style.display = active ? (s === 'screenIdle' ? '' : 'flex') : 'none';
       }
     });
+    if (id === 'screenPlace') renderSolveQuality(state.solve);
     if (id !== 'screenGuide') state.prevScreen = id;
     state.screen = id;
     $('modes').hidden = id === 'screenWork';
@@ -218,6 +209,7 @@
     if (button.id === 'mode2') {
       if (state.screen !== 'screen2') last3DScreen = state.screen;
       showScreen('screen2');
+      if(tracker2Panel)tracker2Panel.restoreSelected();
       if (prefs) prefs.set('trackerMode', '2d');
       return;
     }
@@ -226,48 +218,6 @@
     if (last3DScreen === 'screenPlace') schedulePreviewDraw();
     if (prefs) prefs.set('trackerMode', '3d');
   }, true);
-
-  function pruneOldCache(cacheRoot) {
-    if (!fs || !path || !cacheRoot || !fs.existsSync(cacheRoot)) return;
-    const cutoff = Date.now() - 14 * 86400 * 1000;
-    try {
-      for (const entry of fs.readdirSync(cacheRoot)) {
-        const full = path.join(cacheRoot, entry);
-        const st = fs.statSync(full);
-        if (st.isDirectory() && st.mtimeMs < cutoff) {
-          fs.rmSync(full, { recursive: true, force: true });
-        }
-      }
-    } catch (_) {}
-  }
-
-  function computeCacheDir(clip, width, lens) {
-    const cacheRoot = appDataCacheRoot();
-    if (!cacheRoot || !crypto || !fs) return null;
-    fs.mkdirSync(cacheRoot, { recursive: true });
-    pruneOldCache(cacheRoot);
-
-    let size = 0, mtime = 0;
-    try {
-      const st = fs.statSync(clip.mediaPath);
-      size = st.size;
-      mtime = Math.round(st.mtimeMs);
-    } catch (_) {}
-
-    const raw = [
-      clip.mediaPath,
-      size,
-      mtime,
-      (clip.inSec || 0).toFixed(3),
-      (clip.durSec || 0).toFixed(3),
-      (clip.fps || 30).toFixed(3),
-      width,
-      lens ? 1 : 0,
-      'v3', $('solver3').value,clip.srcInSec,
-    ].join('|');
-    const hash = crypto.createHash('md5').update(raw).digest('hex').slice(0, 16);
-    return path.join(cacheRoot, hash);
-  }
 
   function loadPreviewImage(frameIdx) {
     if (!state.prevDir || !fs || !path) return null;
@@ -316,7 +266,20 @@
     }
   }
 
+  let livePreviewQueued = false, livePreviewFrame = null, livePreviewPath = '';
   function drawLivePreview(frameNum, pts) {
+    livePreviewFrame = { frameNum, pts };
+    if (livePreviewQueued) return;
+    livePreviewQueued = true;
+    requestAnimationFrame(() => {
+      livePreviewQueued = false;
+      const next = livePreviewFrame;
+      if (!next || state.screen !== 'screenWork') return;
+      renderLivePreview(next.frameNum, next.pts);
+    });
+  }
+
+  function renderLivePreview(frameNum, pts) {
     const cv = $('liveCv');
     const img = $('liveImg');
     const wait = $('liveWait');
@@ -324,7 +287,8 @@
     if (state.prevDir && fs && path) {
       const idx = Math.max(0, (frameNum || 1) - 1);
       const p = path.join(state.prevDir, `p${String(idx).padStart(5, '0')}.jpg`);
-      if (fs.existsSync(p) && img) {
+      if (p !== livePreviewPath && fs.existsSync(p) && img) {
+        livePreviewPath = p;
         img.src = 'file:///' + p.replace(/\\/g, '/');
         img.hidden = false;
         if (wait) wait.hidden = true;
@@ -335,16 +299,17 @@
     if (!pts || !pts.length) return;
     ctx.strokeStyle = '#34d399';
     ctx.lineWidth = 1.4;
-    for (let i = 0; i < pts.length; i++) {
+    ctx.beginPath();
+    const stride = Math.max(1, Math.ceil(pts.length / 900));
+    for (let i = 0; i < pts.length; i += stride) {
       const x = pts[i][0] * cv.width;
       const y = pts[i][1] * cv.height;
-      ctx.beginPath();
       ctx.moveTo(x - 4, y);
       ctx.lineTo(x + 4, y);
       ctx.moveTo(x, y - 4);
       ctx.lineTo(x, y + 4);
-      ctx.stroke();
     }
+    ctx.stroke();
   }
 
   function activeSlot() {
@@ -1072,6 +1037,44 @@
     updateButtons();
   }
 
+  function monitorAnalysis(child) {
+    const start=Date.now();
+    let updated = start, stage = 'Starting analysis';
+    const tick = () => {
+      if (state.child !== child) { clearInterval(timer); return; }
+      $('wTime').textContent = Math.floor((Date.now()-start)/1000) + 's';
+      const delay = Math.floor((Date.now()-updated)/1000);
+      $('wEta').textContent = delay >= 30 ? 'No progress update for ' + delay + 's' : stage;
+    };
+    const timer = setInterval(tick, 1000);
+    child.once('close', () => clearInterval(timer));
+    tick();
+    return msg => {
+      if (state.child !== child) return;
+      updated = Date.now();
+      if (msg.stage === 'solve' || msg.stage === 'lens') {
+        stage = msg.stage === 'lens' ? 'Lens correction' : 'Camera solve';
+        $('wTitle').textContent = 'Solving 3D camera';
+        $('wFrames').textContent = msg.msg || 'Reconstructing camera motion';
+      } else if (msg.stage === 'done') {
+        stage = 'Finishing';
+        $('wFrames').textContent = 'Loading camera solution';
+      } else if (msg.stage === 'track') {
+        stage = 'Feature tracking';
+        if (msg.frame > 2 && msg.frames > msg.frame) {
+          const remaining = (updated-start) * (msg.frames-msg.frame) / (1000*msg.frame);
+          stage = '~' + Math.ceil(remaining) + 's of frames left';
+        }
+        if (msg.frames) $('wFrames').textContent = msg.frame ? 'Frame '+msg.frame+' / '+msg.frames : msg.frames+' frames';
+      }
+      if (msg.pct != null) {
+        setAnalysisProgress(Math.max(2,msg.pct));
+        $('wPct').textContent = msg.pct+'%';
+      }
+      tick();
+    };
+  }
+
   function analysisStartFailed(error) {
     state.busy = false;
     state.child = null;
@@ -1082,11 +1085,11 @@
     window.otMediaErrors.show('Could not start the 3D engine. Check the installation and available disk space, then retry.');
   }
 
-  function runAnalyze(forceRetrack = false) {
-    return startAnalysis(forceRetrack).catch(analysisStartFailed);
+  function runAnalyze() {
+    return startAnalysis().catch(analysisStartFailed);
   }
 
-  async function startAnalysis(forceRetrack) {
+  async function startAnalysis() {
     if (!state.sel || state.busy) return;
     if($('solver3').value==='colmap'&&!fs.existsSync(path.join(process.env.APPDATA,'openTracker','engines-v1','Scripts','python.exe'))){
       window.otMediaErrors.show('Run scripts/setup-engines.ps1 to install COLMAP first.');
@@ -1101,23 +1104,14 @@
 
     const quality = parseInt($('quality').value, 10) || 960;
     const lens = $('solver3').value!=='colmap' && $('lensSearch').checked;
-    const cacheDir = computeCacheDir(clip, quality, lens);
-    const workDir = cacheDir || path.join(os.tmpdir(), 'opentracker-' + Date.now());
+    if (!workspaces) throw Error('Temporary tracking storage is unavailable. Reopen the panel and try again.');
+    const workDir = state.workDir || workspaces.temporary();
+    state.workDir = workDir;
     const solveFile = path.join(workDir, 'solve.json');
     const prevDir = path.join(workDir, 'prev');
-
-    if (!forceRetrack && cacheDir && fs.existsSync(solveFile) && fs.existsSync(prevDir)) {
-      try {
-        const cached = JSON.parse(fs.readFileSync(solveFile, 'utf8'));
-        if (cached && cached.ok && cached.cams && cached.cams.length) {
-          log(`Cache hit: ${workDir}`);
-          enterPlaceScreen(clip, cached, workDir, prevDir);
-          return;
-        }
-      } catch (_) {}
-    }
-
+    fs.rmSync(prevDir, { recursive: true, force: true });
     fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(prevDir, { recursive: true });
     state.busy = true;
     state.bg = clip;
     state.workDir = workDir;
@@ -1130,7 +1124,6 @@
     if ($('liveImg')) $('liveImg').hidden = true;
     if ($('liveWait')) $('liveWait').hidden = false;
 
-    const startTime = Date.now();
     const srcStart = clip.srcInSec != null ? clip.srcInSec : (clip.inSec || 0);
     const args = [
       path.join(extRoot(), 'engine', 'cli.js'),
@@ -1158,6 +1151,7 @@
       cwd: path.join(extRoot(), 'engine'),
     });
     state.child = child;
+    const report = monitorAnalysis(child);
     child.once('error', (error) => {
       if (state.child === child) analysisStartFailed(error);
     });
@@ -1165,6 +1159,7 @@
     let buf = '';
     let lastJson = null;
     child.stdout.on('data', (chunk) => {
+      if (state.child !== child) return;
       buf += chunk.toString('utf8');
       const lines = buf.split('\n');
       buf = lines.pop();
@@ -1177,26 +1172,9 @@
             if (msg.stage === 'decode') $('wTitle').textContent = 'Decoding frames';
             if (msg.stage === 'track') {
               $('wTitle').textContent = 'Tracking 2D features';
-              drawLivePreview(msg.frame, msg.pts);
+              if (msg.frame && msg.pts) drawLivePreview(msg.frame, msg.pts);
             }
-            if (msg.stage === 'solve') $('wTitle').textContent = 'Solving 3D camera';
-            if (msg.stage === 'lens') {
-              $('wTitle').textContent = msg.msg || 'Optimizing camera solve';
-              $('wFrames').textContent = 'Comparing camera solutions';
-            }
-            if (msg.pct != null) {
-              setAnalysisProgress(Math.max(2, msg.pct));
-              $('wPct').textContent = `${msg.pct}%`;
-              const elapsed = (Date.now() - startTime) / 1000;
-              $('wTime').textContent = `${elapsed.toFixed(0)}s`;
-              if (msg.pct > 5) {
-                const eta = Math.max(0, elapsed * ((100 - msg.pct) / msg.pct));
-                $('wEta').textContent = `~${eta.toFixed(0)}s left`;
-              }
-            }
-            if (msg.frames) {
-              $('wFrames').textContent = msg.frame ? `Frame ${msg.frame} / ${msg.frames}` : `${msg.frames} frames`;
-            }
+            report(msg);
           }
         } catch (_) {}
       }
@@ -1209,7 +1187,8 @@
       if (state.child !== child) return;
       state.busy = false;
       state.child = null;
-      if (code !== 0 && (!lastJson || !lastJson.ok)) {
+      if (code !== 0 || (lastJson && lastJson.ok === false)) {
+        state.retrack = null;
         showScreen('screenIdle');
         const details = (lastJson && lastJson.error) || stderr.trim();
         window.otMediaErrors.show(external&&lastJson&&lastJson.error?lastJson.error:window.otMediaErrors.brief(details, 'Could not analyze the video. Try another clip.'));
@@ -1251,6 +1230,24 @@
     enterPlaceScreen(state.bg, solve, state.workDir, state.prevDir);
   }
 
+  function renderSolveQuality(solve) {
+    const panel = $('solveQuality3');
+    panel.hidden = !solve;
+    if (!solve) return;
+    const {count, error, grade, metric, tip} = OtLogic.solveQuality(solve);
+    const value = error === null ? '—' : (error > 0 && error < .005 ? '<0.01' : error.toFixed(2)) + ' px';
+    $('solveError3').textContent = value;
+    $('solveGrade3').textContent = grade;
+    $('solvePoints3').textContent = solve.nodal ? 'Rotation only' :
+      count.toLocaleString() + (count === 1 ? ' point' : ' points');
+    $('solveTip3').hidden = !tip;
+    $('solveTip3').textContent = tip;
+    panel.title = error === null ? tip :
+      metric + ' reprojection error at ' + solve.width + ' × ' + solve.height +
+      ' tracking resolution. Lower is better. The rating is an estimate. Check placement across the shot.';
+    log('Camera solve ' + grade + ' · ' + metric + ' ' + value + ' · ' + $('solvePoints3').textContent);
+  }
+
   function enterPlaceScreen(clip, solve, workDir, prevDir) {
     state.bg = clip;
     state.solve = solve;
@@ -1276,7 +1273,6 @@
     if (activeSlot().selState) applySelState(activeSlot().selState, false);
     else drawCanvas();
     updateButtons();
-    log(`Solve loaded: ${solve.frames} frames, ${solve.points ? solve.points.length : 0} pts, RMS ${(solve.stats?.rms || 0).toFixed(2)}px`);
   }
 
   function loadImageBuffer(filePath) {
@@ -1617,6 +1613,7 @@
     $('wTitle').textContent = 'Recalculating 3D camera';
     $('wFrames').textContent = `Ignoring ${state.ign.length} mask area(s)`;
     setAnalysisProgress(10);
+    $('wPct').textContent = '10%';
 
     const ch = cp.spawn(
       resolveNodeBin(),
@@ -1624,31 +1621,42 @@
         path.join(extRoot(), 'engine', 'cli.js'),
         'resolve',
         '--tracks', tracksPrefix,
+        '--k1', String(state.solve.k1 || 0),
         '--ignore', ignPath,
         '--out', outPath,
       ],
       { windowsHide: true, cwd: path.join(extRoot(), 'engine') }
     );
     state.child = ch;
-    ch.stdout.on('data', (d) => {
-      d.toString('utf8').split('\n').forEach((line) => {
+    const report = monitorAnalysis(ch);
+    let pending = '', failure = '';
+    ch.stderr.on('data', d => { failure = (failure+d).slice(-2048); });
+    ch.on('error', e => { failure = e.message; });
+    ch.stdout.on('data', d => {
+      const lines = (pending + d).split('\n');
+      pending = lines.pop();
+      for (const line of lines) {
         try {
-          const m = JSON.parse(line);
-          if (m.pct != null) {
-            setAnalysisProgress(m.pct);
-            $('wPct').textContent = `${m.pct}%`;
-          }
+          const msg = JSON.parse(line);
+          if (msg.error) failure = msg.error;
+          if (msg.stage) report(msg);
         } catch (_) {}
-      });
+      }
     });
     ch.on('close', (code) => {
       if (state.child !== ch) return;
       state.busy = false;
       state.resolving = false;
       state.child = null;
-      if (code === 0 && fs.existsSync(outPath)) {
-        state.solve = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+      try {
+        if (code !== 0) throw Error(failure || 'Camera re-solve failed.');
+        const next = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+        if (!next.ok) throw Error(next.error || 'No camera solution.');
+        state.solve = next;
         state.ignDirty = false;
+      } catch (e) {
+        log('Camera re-solve failed: ' + e.message);
+        window.otMediaErrors.show('Could not re-solve. Kept the previous camera.');
       }
       showScreen('screenPlace');
       if (activeSlot().selState) applySelState(activeSlot().selState, false);
@@ -1780,7 +1788,7 @@
       };
     });
 
-    $('btnTrack').onclick = () => runAnalyze(false);
+    $('btnTrack').onclick = () => runAnalyze();
     const forceClipRefresh = async () => {
       state.thumbKey = null;
       state.lastSelKey = null;
@@ -1788,18 +1796,7 @@
       if (state.screen === 'screenPlace') await refreshLayers();
     };
     if ($('btnRefreshClip')) $('btnRefreshClip').onclick = forceClipRefresh;
-    if ($('btnReanalyse')) $('btnReanalyse').onclick = () => runAnalyze(true);
-    $('btnCancel').onclick = () => {
-      if (state.child) { try { state.child.kill(); } catch (_) {} }
-      state.child = null;
-      state.retrack = null;
-      state.busy = false;
-      showScreen(state.resolving ? 'screenPlace' : 'screenIdle');
-      state.resolving = false;
-      updateButtons();
-    };
     $('btnBackIdle').onclick = () => {
-      state.skipAutoCacheKey = state.bg ? `${state.bg.mediaPath}|${state.bg.inSec}|${state.bg.durSec}` : null;
       showScreen('screenIdle');
     };
     $('btnGuideBack').onclick = () => showScreen(state.prevScreen || 'screenIdle');
@@ -1929,7 +1926,7 @@
       if (!state.bg || !state.solve) return;
       state.retrack = { oldW: state.solve.width, oldH: state.solve.height };
       state.sel = state.bg;
-      runAnalyze(true);
+      runAnalyze();
     };
     $('btnSelfTest').onclick = async () => {
       const rep = $('stReport');
@@ -2210,42 +2207,20 @@
     });
   }
 
-  function loadIdlePreviewAndCache(sel) {
+  function loadIdlePreview(sel) {
     if (!sel || !sel.mediaPath || !fs || !path) return;
-    const quality = parseInt($('quality').value, 10) || 960;
-    const lens = $('solver3').value!=='colmap' && $('lensSearch').checked;
-    const cacheDir = computeCacheDir(sel, quality, lens);
-    const solveFile = cacheDir ? path.join(cacheDir, 'solve.json') : null;
-    const prevDir = cacheDir ? path.join(cacheDir, 'prev') : null;
     const clipKey = `${sel.mediaPath}|${sel.inSec}|${sel.durSec}`;
-
-    if (solveFile && prevDir && fs.existsSync(solveFile) && fs.existsSync(prevDir)) {
-      $('cacheHint').hidden = false;
-      if (state.skipAutoCacheKey !== clipKey) {
-        try {
-          const cached = JSON.parse(fs.readFileSync(solveFile, 'utf8'));
-          if (cached && cached.ok && cached.cams && cached.cams.length) {
-            enterPlaceScreen(sel, cached, cacheDir, prevDir);
-            return;
-          }
-        } catch (_) {}
-      }
-      const p0 = path.join(prevDir, 'p00000.jpg');
-      if (fs.existsSync(p0)) {
-        $('idleThumb').src = 'file:///' + p0.replace(/\\/g, '/');
-        $('idleThumb').hidden = false;
-        $('idleEmpty').hidden = true;
-        return;
-      }
-    } else {
-      $('cacheHint').hidden = true;
-    }
-
     if (state.thumbKey === clipKey) return;
+    if (state.thumbDir && workspaces) workspaces.release(state.thumbDir);
     state.thumbKey = clipKey;
+    state.thumbDir = workspaces ? workspaces.temporary() : null;
+    if (!state.thumbDir) {
+      window.otMediaErrors.show('Temporary preview storage is unavailable. Reopen the panel and try again.');
+      return;
+    }
     $('idleThumb').hidden = true;
     $('idleEmpty').hidden = false;
-    const thumbFile = path.join(os.tmpdir(), `ot-thumb-${Date.now()}.jpg`);
+    const thumbFile = path.join(state.thumbDir, 'thumbnail.jpg');
     const srcStart = sel.srcInSec != null ? sel.srcInSec : (sel.inSec || 0);
     cp.execFile(
       resolveNodeBin(),
@@ -2254,6 +2229,8 @@
       (err) => {
         if (state.thumbKey !== clipKey) return;
         if (err || !fs.existsSync(thumbFile)) {
+          workspaces.release(state.thumbDir);
+          state.thumbDir = null;
           if (state.screen === 'screenIdle' && !state.busy) {
             window.otMediaErrors.show('Preview unavailable. Check that the source file is online and FFmpeg is installed, then click Load Clip.');
           }
@@ -2277,21 +2254,21 @@
 
       if (state.screen === 'screenIdle') {
         if (sel && sel.ok && !sel.none) {
-          if (forceLoad) state.skipAutoCacheKey = null;
           state.sel = sel;
           $('clipTrackBadge').textContent = `V${sel.track + 1}`;
           $('clipTrackBadge').hidden = false;
           $('bgName').parentElement.hidden = false;
           $('bgName').textContent = sel.name;
           $('bgMeta').textContent = `${sel.durSec.toFixed(1)}s · ${sel.fps.toFixed(2)} fps` + (sel.fromPlayhead ? ' · At playhead' : '');
-          loadIdlePreviewAndCache(sel);
+          loadIdlePreview(sel);
         } else {
           state.sel = null;
+          if (state.thumbDir && workspaces) workspaces.release(state.thumbDir);
+          state.thumbDir = null;
           state.thumbKey = null;
           $('clipTrackBadge').hidden = true;
           $('idleThumb').hidden = true;
           $('idleEmpty').hidden = false;
-          $('cacheHint').hidden = true;
           $('bgName').parentElement.hidden = true;
           $('bgMeta').textContent = 'Click a clip on Premiere timeline or move playhead over one and press Load Clip';
         }
@@ -2313,13 +2290,12 @@
             }
           }
         } else if (forceLoad) {
-          state.skipAutoCacheKey = `${sel.mediaPath}|${sel.inSec}|${sel.durSec}`;
           state.sel = sel;
           showScreen('screenIdle');
           $('bgName').parentElement.hidden = false;
           $('bgName').textContent = sel.name;
           $('bgMeta').textContent = `${sel.durSec.toFixed(1)}s · ${sel.fps.toFixed(2)} fps`;
-          loadIdlePreviewAndCache(sel);
+          loadIdlePreview(sel);
           updateButtons();
         }
       } else if (forceLoad && sel && sel.none) {
@@ -2392,7 +2368,7 @@
       }
     }
     try {
-      tracker2Panel = window.initTracker2D({fs, path, os, cp, evalHost, extRoot, resolveNodeBin, log});
+      tracker2Panel = window.initTracker2D({nodeReq,fs, path, os, cp, evalHost, extRoot, resolveNodeBin, log});
     } catch (error) {
       log('Tracker 2D initialization failed: ' + error.message);
       window.otMediaErrors.show('Tracker 2D could not start. Reopen the panel to retry.');
@@ -2419,9 +2395,13 @@
     $('solver3').onchange=()=>{
       $('solverOptions3').querySelector('summary').textContent=$('solver3').value==='colmap'?'Solver options · COLMAP':'Solver options';
       $('lensSearch').disabled=$('solver3').value==='colmap';
-      $('cacheHint').hidden=true;
     };
   }
+
+  window.addEventListener('beforeunload', () => {
+    if (state.child) { try { state.child.kill(); } catch (_) {} }
+    if (workspaces) workspaces.close(resolveNodeBin());
+  });
 
   document.addEventListener('DOMContentLoaded', boot);
 })();

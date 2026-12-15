@@ -449,7 +449,42 @@
     });
   }
 
+  // Each exported native point stores RMS over its own observations.
+  // Reconstruct the overall RMS without giving short tracks extra weight.
+  function solveQuality(solve) {
+    const points = solve && Array.isArray(solve.points) ? solve.points : [];
+    const count = points.length;
+    const missing = {count, error:null, grade:'Unavailable', metric:'', tip:'No measured reprojection error. Try re-tracking the clip.'};
+    if (!solve || !solve.ok) return missing;
+    if (solve.nodal) return {...missing, count:0, grade:'Depth unavailable',
+      tip:'Try a shot where the camera moves sideways, not just pans.'};
+    if (!count) return missing;
+    let error, metric;
+    if (solve.solver === 'colmap') {
+      // COLMAP exports a mean across reconstructed points, not an RMS.
+      error = solve.stats && solve.stats.rms;
+      metric = 'Mean';
+    } else {
+      let squared = 0, observations = 0;
+      for (const point of points) {
+        if (!point || !Number.isFinite(point.err) || point.err < 0 ||
+            !Number.isInteger(point.nObs) || point.nObs < 2) return missing;
+        squared += point.err * point.err * point.nObs;
+        observations += point.nObs;
+      }
+      error = Math.sqrt(squared / observations);
+      metric = 'RMS';
+    }
+    if (!Number.isFinite(error) || error < 0) return missing;
+    const grade = error < 0.5 ? 'Excellent' : error < 1 ? 'Good' : error <= 2 ? 'Fair' : 'Poor';
+    const tip = error > 2 ? (solve.solver === 'colmap'
+      ? 'Try a shorter section with clear, stationary details.'
+      : 'Exclude moving objects and re-solve, or try a shorter shot.') : '';
+    return {count, error, grade, metric, tip};
+  }
+
   return {
+    solveQuality,
     keySchedule,
     keyTimes,
     sampleTrackAt,

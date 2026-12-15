@@ -589,6 +589,15 @@ function solveFast(tracks, width, height, opts = {}) {
     }
   }
 
+  let lastProgress = -1;
+  function report(value, msg) {
+    const step = Math.floor(value * 100);
+    if (onProgress && step > lastProgress) {
+      lastProgress = step;
+      onProgress(value, msg);
+    }
+  }
+  report(0, 'Preparing camera keyframes');
   // Index tracks per keyframe for fast overlap lookup
   const kfFrameSet = new Map();
   kfFrames.forEach((f, idx) => kfFrameSet.set(f, idx));
@@ -668,7 +677,9 @@ function solveFast(tracks, width, height, opts = {}) {
   // Stage 1: Fast baseline screening at nominal f0 across top 8 pairs (220 iters vs 500)
   const screened = [];
   const topPairs = candidatePairs.slice(0, 8);
+  let screenedCount = 0;
   for (const pair of topPairs) {
+    report(.02+.1*screenedCount++/topPairs.length, 'Matching camera views');
     const sh = sharedTracks(pair.ki, pair.kj);
     const uv1 = sh.map((s) => s.uv1);
     const uv2 = sh.map((s) => s.uv2);
@@ -681,11 +692,13 @@ function solveFast(tracks, width, height, opts = {}) {
 
   // Stage 2: Sweep focal multipliers ONLY on the winning top 2 pairs (~4-6x faster on low-end CPUs)
   const sweepPairs = screened.slice(0, 2);
+  let focalCount = 0;
   for (const item of sweepPairs) {
     const sh = sharedTracks(item.pair.ki, item.pair.kj);
     const uv1 = sh.map((s) => s.uv1);
     const uv2 = sh.map((s) => s.uv2);
     for (const mult of fMults) {
+      report(.12+.16*focalCount++/(sweepPairs.length*fMults.length), 'Estimating focal length');
       const fc = f0 * mult;
       const res = estimateTwoViewE(uv1, uv2, fc, cx, cy, k1, 300, 2.5);
       if (
@@ -716,6 +729,7 @@ function solveFast(tracks, width, height, opts = {}) {
     const allCams = new Array(totalFrames);
     allCams[0] = { R: eye3(), t: [0, 0, 0] };
     for (let fr = 1; fr < totalFrames; fr++) {
+      report(.3+.65*fr/totalFrames, 'Estimating camera rotation');
       const prevMap = new Map();
       for (const [ti, u, v] of frameSet[fr - 1]) prevMap.set(ti, [u, v]);
       const uv1 = [], uv2 = [];
@@ -988,14 +1002,16 @@ function solveFast(tracks, width, height, opts = {}) {
       registeredSinceBA = 0;
     }
     if (onProgress) {
-      onProgress(0.3 + 0.45 * ((oi + 1) / order.length));
+      report(0.3 + 0.45 * ((oi + 1) / order.length), 'Registering camera views');
     }
   }
 
+  report(.76, 'Refining 3D points');
   // Final global Bundle Adjustment rounds (two-stage outlier tightening)
   triangulatePendingTracks();
   runBAOnInitialized(12, opts.optF !== false, 2.5);
   triangulatePendingTracks();
+  report(.84, 'Optimizing camera motion');
   const baRes = runBAOnInitialized(12, opts.optF !== false, 1.6) || { rms: 0, inliers: 0 };
 
   // Normalize scene depth so median point depth across initialized keyframes is 10 units
@@ -1040,6 +1056,7 @@ function solveFast(tracks, width, height, opts = {}) {
   }
 
   for (let fr = 0; fr < totalFrames; fr++) {
+    report(.91+.06*fr/totalFrames, 'Refining frame positions');
     if (allCams[fr]) continue;
     // Linear interpolate pose from neighboring keyframes as seed
     let pFr = -1, nFr = -1;
@@ -1071,6 +1088,7 @@ function solveFast(tracks, width, height, opts = {}) {
     allCams[fr] = pnp ? pnp.cam : seed;
   }
 
+  report(.98, 'Checking reprojection error');
   // Export clean 3D point cloud array with average reprojection error
   const pointsOut = [];
   for (const [ti, xyz] of track3D.entries()) {

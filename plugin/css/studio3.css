@@ -1,6 +1,6 @@
 /* Track 3D layout. All colors come from the existing monochrome skin. */
 #app :is(#screenIdle,#screenWork,#screenPlace) .card-title {font-size:13px;font-weight:600}
-#app :is(#btnRefreshClip,#btnRefreshLayers,#btnCancel,#btnAttach) {display:inline-flex;align-items:center;justify-content:center;gap:6px}
+#app :is(#btnRefreshClip,#btnRefreshLayers,#btnAttach) {display:inline-flex;align-items:center;justify-content:center;gap:6px}
 #app #screenIdle .card-head {margin-bottom:10px}
 #app #idleStage {border-radius:7px;max-height:38vh}
 #idleEmpty strong {font-size:14px;color:var(--text-primary)}
@@ -23,7 +23,7 @@
 #app #qPills .seg.active::after {color:var(--pressed)}
 #app #cardQuality .lg-toggle-row {border-top:1px solid var(--line);padding:12px 0 0;margin-top:12px}
 #app #cardQuality .toggle-sub {font-size:12px;line-height:1.5}
-#app #btnTrack,#app #btnCancel {width:100%;min-height:38px}
+#app #btnTrack {width:100%;min-height:38px}
 #app #screenWork .work-card {width:100%;max-width:880px;margin-inline:auto}
 .analysisLabel {display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-secondary);margin-bottom:13px}
 #app .work-head {display:flex;align-items:center;gap:8px;justify-content:space-between}
@@ -33,7 +33,6 @@
 #app #screenWork .work-foot {display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:12px;font-variant-numeric:tabular-nums}
 #app #liveStage {border-radius:7px;margin:14px 0}
 #app #screenWork .progress-track {height:5px}
-#app #btnCancel {margin-top:16px}
 #app #screenPlace .place-toolbar {gap:6px}
 #app #screenPlace .view-hud-bar {gap:6px;padding:6px}
 #app #screenPlace .hud-btn {min-height:28px;padding:3px 7px;font-size:12px}
@@ -82,3 +81,13 @@
 #app #solverOptions3 .solverRow {margin-top:6px}
 #app #kindSeg {grid-template-columns:minmax(0,1.6fr) minmax(0,1fr)}
 #app #kindSeg .seg {white-space:normal;line-height:1.2;height:auto}
+
+#solveQuality3 {
+  padding:8px 11px;border:1px solid var(--line);border-radius:8px;
+  background:var(--trough-bg);color:var(--text-secondary);font-size:12px;
+  line-height:1.5;font-variant-numeric:tabular-nums;
+}
+#solveQuality3 > div {display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
+#solveQuality3 > div:first-child {color:var(--text-primary);font-size:13px;font-weight:600}
+#solveQuality3 strong {font-weight:600}
+#solveTip3 {margin:4px 0 0;color:var(--text-primary)}

@@ -3,6 +3,31 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const {profile}=require('./workflow2');
+
+// Assemble each frame once. A partial pipe read should never copy the
+// entire growing frame again. Each consumer gets an independent buffer.
+function collectFrames(child,frameBytes,outW,outH,onFrame){
+  let pending=Buffer.allocUnsafe(frameBytes),filled=0,count=0;
+  child.stdout.on('data',chunk=>{
+    for(let at=0;at<chunk.length;){
+      const size=Math.min(chunk.length-at,frameBytes-filled);
+      chunk.copy(pending,filled,at,at+size);
+      filled+=size;at+=size;
+      if(filled===frameBytes){
+        if(onFrame)onFrame(new Uint8Array(pending.buffer,pending.byteOffset,frameBytes),count,outW,outH);
+        count++;filled=0;pending=Buffer.allocUnsafe(frameBytes);
+      }
+    }
+  });
+  return ()=>count;
+}
+function decoderOptions(info,opts){
+  const args=['-threads',String(profile().threads)];
+  if(process.platform==='win32'&&opts.gpu!==false&&Math.max(info.width,info.height)>=1920)
+    args.push('-hwaccel','d3d11va');
+  return args;
+}
 
 function resolveBinary(name) {
   const isWin = process.platform === 'win32';
@@ -102,7 +127,7 @@ function decodeGray(inputPath, opts = {}, onFrame) {
     if (opts.start != null && opts.start > 0) {
       args.push('-ss', String(opts.start));
     }
-    args.push('-i', inputPath);
+    args.push(...decoderOptions(info,opts),'-i', inputPath);
     if (opts.duration != null && opts.duration > 0) {
       args.push('-t', String(opts.duration));
     }
@@ -117,27 +142,20 @@ function decodeGray(inputPath, opts = {}, onFrame) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    let pending = Buffer.alloc(0);
+    const frames=collectFrames(child,frameBytes,outW,outH,onFrame);
     let stderr = '';
-    let frameCount = 0;
-
-    child.stdout.on('data', (chunk) => {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-      while (pending.length >= frameBytes) {
-        const frameBuf = pending.subarray(0, frameBytes);
-        pending = pending.subarray(frameBytes);
-        if (onFrame) onFrame(new Uint8Array(frameBuf), frameCount, outW, outH);
-        frameCount++;
-      }
-    });
-
     child.stderr.on('data', (d) => {
       stderr += d.toString('utf8');
     });
 
     child.on('error', (err) => reject(err));
     child.on('close', (code) => {
-      if (code !== 0 && frameCount === 0) {
+      const frameCount=frames();
+      if(!frameCount&&args.includes('-hwaccel')){
+        resolve(decodeGray(inputPath,{...opts,gpu:false},onFrame));
+        return;
+      }
+      if (code !== 0 || !frameCount) {
         reject(new Error(`FFmpeg failed (${code}): ${stderr.trim()}`));
         return;
       }
@@ -251,7 +269,7 @@ function decodeAndPreview(inputPath, opts = {}, onFrame) {
     if (opts.start != null && opts.start > 0) {
       args.push('-ss', String(opts.start));
     }
-    args.push('-i', inputPath);
+    args.push(...decoderOptions(info,opts),'-i', inputPath);
     if (opts.duration != null && opts.duration > 0) {
       args.push('-t', String(opts.duration));
     }
@@ -265,7 +283,7 @@ function decodeAndPreview(inputPath, opts = {}, onFrame) {
     args.push(
       '-filter_complex', filterGraph,
       '-map', '[outg]', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
-      '-map', '[outp]', '-q:v', '5', '-start_number', '0', path.join(opts.previewsDir, 'p%05d.jpg')
+      '-map', '[outp]', ...(opts.duration>0?['-t',String(opts.duration)]:[]), '-q:v', '5', '-start_number', '0', path.join(opts.previewsDir, 'p%05d.jpg')
     );
 
     const child = spawn(info.ffmpeg, args, {
@@ -273,27 +291,20 @@ function decodeAndPreview(inputPath, opts = {}, onFrame) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    let pending = Buffer.alloc(0);
+    const frames=collectFrames(child,frameBytes,outW,outH,onFrame);
     let stderr = '';
-    let frameCount = 0;
-
-    child.stdout.on('data', (chunk) => {
-      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-      while (pending.length >= frameBytes) {
-        const frameBuf = pending.subarray(0, frameBytes);
-        pending = pending.subarray(frameBytes);
-        if (onFrame) onFrame(new Uint8Array(frameBuf), frameCount, outW, outH);
-        frameCount++;
-      }
-    });
-
     child.stderr.on('data', (d) => {
       stderr += d.toString('utf8');
     });
 
     child.on('error', (err) => reject(err));
     child.on('close', (code) => {
-      if (code !== 0 && frameCount === 0) {
+      const frameCount=frames();
+      if(!frameCount&&args.includes('-hwaccel')){
+        resolve(decodeAndPreview(inputPath,{...opts,gpu:false},onFrame));
+        return;
+      }
+      if (code !== 0 || !frameCount) {
         reject(new Error(`FFmpeg single-pass decode failed (${code}): ${stderr.trim()}`));
         return;
       }

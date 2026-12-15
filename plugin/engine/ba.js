@@ -170,6 +170,11 @@ function bundleAdjust(cams, points, obs, opts = {}) {
   let curEval = evaluateCost(cams, points, f);
 
   const U = new Float64Array(nSys * nSys);
+  // Reuse the per-point Schur workspace across all points and damping retries.
+  const crossBlocks = Array.from({length:cams.length}, () => new Float64Array(18));
+  const cameras = new Int32Array(cams.length);
+  const seen = new Uint8Array(cams.length);
+  const Y = new Float64Array(18);
   const gC = new Float64Array(nSys);
   const V = new Float64Array(P * 9);
   const gP = new Float64Array(P * 3);
@@ -365,9 +370,9 @@ function bundleAdjust(cams, points, obs, opts = {}) {
         Vinv[vo + 6] = iv20; Vinv[vo + 7] = iv21; Vinv[vo + 8] = iv22;
 
         // Aggregate W_p by camera variable + optional focal border
-        const Wlist = [];
+        let used = 0;
         let wf0 = 0, wf1 = 0, wf2 = 0;
-        const wMap = new Map();
+        seen.fill(0);
 
         for (let t = 0; t < terms.length; t++) {
           const tm = terms[t];
@@ -378,12 +383,14 @@ function bundleAdjust(cams, points, obs, opts = {}) {
             wf2 += w * (tm.jf0 * tm.jx0[2] + tm.jf1 * tm.jx1[2]);
           }
           if (tm.cv < 0) continue;
-          let Wc = wMap.get(tm.cv);
-          if (!Wc) {
-            Wc = new Float64Array(18); // 6x3
-            wMap.set(tm.cv, Wc);
-            Wlist.push({ cv: tm.cv, Wc });
+          // Most observations arrive in camera order. Also support unordered inputs.
+          const index = tm.cv;
+          if (!seen[index]) {
+            cameras[used++] = index;
+            seen[index] = 1;
+            crossBlocks[index].fill(0);
           }
+          const Wc = crossBlocks[index];
           for (let a = 0; a < 6; a++) {
             for (let b = 0; b < 3; b++) {
               Wc[a * 3 + b] += w * (tm.jc0[a] * tm.jx0[b] + tm.jc1[a] * tm.jx1[b]);
@@ -398,12 +405,9 @@ function bundleAdjust(cams, points, obs, opts = {}) {
         const vig2 = iv20 * gp0 + iv21 * gp1 + iv22 * gp2;
 
         // Schur complement RHS and blocks: S -= W * Vinv * W^T, rhs -= W * Vinv * (-gP)
-        for (let i = 0; i < Wlist.length; i++) {
-          const wi = Wlist[i];
-          const baseI = wi.cv * 6;
-          const Wci = wi.Wc;
-          // Multiply Wci (6x3) * Vinv (3x3) -> Y (6x3)
-          const Y = new Float64Array(18);
+        for (let i = 0; i < used; i++) {
+          const baseI = cameras[i] * 6;
+          const Wci = crossBlocks[cameras[i]];
           for (let a = 0; a < 6; a++) {
             const w0 = Wci[a * 3], w1 = Wci[a * 3 + 1], w2 = Wci[a * 3 + 2];
             rhs[baseI + a] -= w0 * vig0 + w1 * vig1 + w2 * vig2;
@@ -412,22 +416,7 @@ function bundleAdjust(cams, points, obs, opts = {}) {
             Y[a * 3 + 2] = w0 * iv02 + w1 * iv12 + w2 * iv22;
           }
 
-          for (let j = i; j < Wlist.length; j++) {
-            const wj = Wlist[j];
-            const baseJ = wj.cv * 6;
-            const Wcj = wj.Wc;
-            for (let a = 0; a < 6; a++) {
-              const y0 = Y[a * 3], y1 = Y[a * 3 + 1], y2 = Y[a * 3 + 2];
-              const bStart = i === j ? a : 0;
-              for (let b = bStart; b < 6; b++) {
-                const sub = y0 * Wcj[b * 3] + y1 * Wcj[b * 3 + 1] + y2 * Wcj[b * 3 + 2];
-                S[(baseI + a) * nSys + (baseJ + b)] -= sub;
-                if (baseI + a !== baseJ + b) {
-                  S[(baseJ + b) * nSys + (baseI + a)] -= sub;
-                }
-              }
-            }
-          }
+          subtractBlocks(S, nSys, baseI, Y, cameras, crossBlocks, i, used);
 
           if (optF) {
             const fi = nCamParams;
@@ -454,6 +443,10 @@ function bundleAdjust(cams, points, obs, opts = {}) {
         continue;
       }
 
+      // Mirror once per system instead of once per point and camera pair.
+      for (let row = 0; row < nCamParams; row++) {
+        for (let col = row + 1; col < nCamParams; col++) S[col*nSys+row] = S[row*nSys+col];
+      }
       let dc = bandedCholeskySolve(S, rhs, nSys, maxCamSpan, nCamParams);
       if (!dc) dc = solveDense(S, rhs, nSys);
       if (!dc) {
@@ -582,3 +575,22 @@ module.exports = {
   undistortNorm,
   projectPoint,
 };
+
+// Accumulate only the upper triangle, preserving the summation order per cell.
+function subtractBlocks(S, stride, base, y, cameras, blocks, first, count) {
+  for (let j = first; j < count; j++) {
+    const col = cameras[j]*6, w = blocks[cameras[j]];
+    for (let a = 0; a < 6; a++) {
+      const u = y[a*3], v = y[a*3+1], z = y[a*3+2];
+      const row = (base+a)*stride+col;
+      if (col > base) {
+        for (let b=0; b<6; b++) S[row+b] -= u*w[b*3]+v*w[b*3+1]+z*w[b*3+2];
+      } else {
+        for (let b=col===base?a:0; b<6; b++) {
+          const index = col===base ? row+b : (col+b)*stride+base+a;
+          S[index] -= u*w[b*3]+v*w[b*3+1]+z*w[b*3+2];
+        }
+      }
+    }
+  }
+}

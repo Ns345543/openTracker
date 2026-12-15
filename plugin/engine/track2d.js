@@ -3,6 +3,8 @@ const fs=require('fs');
 const {spawn}=require('child_process');
 const {loadCV}=require('./tracker');
 const motion=require('../js/motion2d');
+const workflow=require('./workflow2');
+const os=require('os');
 
 // Work in a cropped area. Never allocate full-frame optical flow pyramids for small targets.
 function flow(cv,before,after,w,h,q,channels,limit){
@@ -23,9 +25,17 @@ function flow(cv,before,after,w,h,q,channels,limit){
     const a=crop(before),b=crop(after),mask=mat(H,W,cv.CV_8UC1);
     const data=mask.data,src={center:q.p,s:q.s,a:q.a};
     data.fill(0);
-    for(let j=Math.max(0,Math.floor(cy-y-extent));j<H&&j<=cy-y+extent;j++)
-      for(let i=Math.max(0,Math.floor(cx-x-extent));i<W&&i<=cx-x+extent;i++)
-        if(motion.inside(z,src,q.r,i+x,j+y))data[j*W+i]=255;
+    // Fill axis-aligned selection rows without redoing trig at each pixel.
+    const aligned=z.kind==='rect'&&q.a+z.angle===0;
+    const left=Math.max(0,Math.ceil(cx-x-r*z.x)),right=Math.min(W,Math.floor(cx-x+r*z.x)+1);
+    for(let j=Math.max(0,Math.floor(cy-y-extent));j<H&&j<=cy-y+extent;j++){
+      if(aligned){
+        if(Math.abs(j+y-cy)<=r*z.y)data.fill(255,j*W+left,j*W+right);
+      }else{
+        for(let i=Math.max(0,Math.floor(cx-x-extent));i<W&&i<=cx-x+extent;i++)
+          if(motion.inside(z,src,q.r,i+x,j+y))data[j*W+i]=255;
+      }
+    }
     const detector=new cv.GFTTDetector(limit,.012,4,3,false,.04),kp=new cv.KeyPointVector();
     mats.push(detector,kp);
     detector.detect(a,kp,mask);
@@ -48,23 +58,69 @@ function flow(cv,before,after,w,h,q,channels,limit){
     }
     const model=motion.fit(pairs,channels);
     if(!model||model.n<Math.max(4,pts.rows*.45,pairs.length*.6)||Math.abs(model.a)>.5)return null;
+    // Compare masked texture after applying the estimated rotation and scale.
+    // A coherent flow on a passing foreground object alone is not sufficient.
+    const co=Math.cos(model.a)*model.s,si=Math.sin(model.a)*model.s;
+    let n=0,sx=0,sy=0,xx=0,yy=0,xy=0;
+    const step=Math.max(1,Math.floor(extent/12));
+    for(let j=0;j<H;j+=step)for(let i=0;i<W;i+=step){
+      if(!mask.data[j*W+i])continue;
+      const dx=i+x-cx,dy=j+y-cy;
+      const X=model.x+co*dx-si*dy,Y=model.y+si*dx+co*dy;
+      if(X<0||Y<0||X>=w-1||Y>=h-1)continue;
+      const ix=Math.floor(X),iy=Math.floor(Y),u=X-ix,v=Y-iy,o=iy*w+ix;
+      const f=before[(j+y)*w+i+x];
+      const g=(1-v)*((1-u)*after[o]+u*after[o+1])+v*((1-u)*after[o+w]+u*after[o+w+1]);
+      n++;sx+=f;sy+=g;xx+=f*f;yy+=g*g;xy+=f*g;
+    }
+    model.appearance=n<12?0:(n*xy-sx*sy)/Math.sqrt(Math.max(1,(n*xx-sx*sx)*(n*yy-sy*sy)));
     return model;
   }finally{for(const m of mats)m.delete();}
 }
 
 // Match preview timing: resample from the clip in-point before cutting the range.
 // For long reverse passes, seek with preroll and retain the original FPS grid.
-async function* decode(j,w,h,start,n,reverse){
-  const seek=reverse&&start>j.fps*10?start-Math.ceil(j.fps):0;
+async function* decode(j,w,h,start,n,reverse,settings){
+  // If the driver rejects this codec, resume CPU decoding at the next unread frame.
+  let emitted=0;
+  if(settings.gpu&&n>=48){
+    try{
+      for await(const frame of frames(j,w,h,start,n,reverse,settings.threads,true,settings.notify)){
+        emitted++;yield frame;
+      }
+      return;
+    }catch(err){
+      settings.gpu=false;
+      if(emitted===n)throw err;
+    }
+  }
+  yield* frames(j,w,h,reverse?start:start+emitted,n-emitted,reverse,settings.threads,false,settings.notify);
+}
+async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
+  const seek=Math.max(0,start-Math.ceil(j.fps));
   const trim='trim=start_frame='+(start-seek)+':end_frame='+(start-seek+n);
+  const report=reverse&&notify&&n>8;
   const filter='fps='+j.fps+(seek?':start_time=0':'')+','+trim+',setpts=PTS-STARTPTS,scale='+w+':'+h+
-    ',format=gray'+(reverse?',reverse':'');
-  const proc=spawn(j.ffmpeg,['-v','error','-threads','2','-ss',String(j.inSec+seek/j.fps),
+    ',format=gray'+(report?',showinfo=checksum=0':'')+(reverse?',reverse':'');
+  const proc=spawn(j.ffmpeg,['-hide_banner','-nostats','-v',report?'info':'error',...(gpu?['-hwaccel','d3d11va']:[]),'-threads',String(threads),'-ss',String(j.inSec+seek/j.fps),
     '-i',j.input,'-an','-filter_threads','1','-vf',filter,'-frames:v',String(n),
     '-threads','1','-pix_fmt','gray','-f','rawvideo','pipe:1'],{windowsHide:true});
   const closed=new Promise(resolve=>proc.once('close',resolve));
   let error='',offset=0,frame=Buffer.allocUnsafe(w*h);
-  proc.stderr.on('data',b=>error+=b);
+  let lastReport=0,partial='';
+  if(report)notify({buffered:0,batch:n});
+  proc.stderr.on('data',b=>{
+    error=(error+b).slice(-2048);
+    if(!report)return;
+    const lines=(partial+b).split('\n');partial=lines.pop().slice(-512);
+    for(const line of lines){
+      const m=/showinfo.*?\] n:\s*(\d+)/.exec(line);
+      if(m&&Date.now()-lastReport>90){
+        lastReport=Date.now();
+        notify({buffered:Number(m[1])+1,batch:n});
+      }
+    }
+  });
   proc.on('error',e=>error=e.message);
   try{
     for await(const chunk of proc.stdout){
@@ -85,7 +141,15 @@ function resize(q,k){
     searchCenter:xy(q.searchCenter),vel:xy(q.vel)};
 }
 async function run(j,onFrame){
-  const cv=await loadCV(),out={};
+  const settings=workflow.profile();
+  settings.gpu=process.platform==='win32'&&Math.max(j.width,j.height)>=1920&&j.gpu!==false;
+  settings.notify=onFrame;
+  // Start decoding before loading the vision runtime. Both can initialize
+  // concurrently without blocking the CEP renderer.
+  const ready=j.mode==='corner'?null:Promise.resolve().then(loadCV);
+  if(ready)ready.catch(()=>{}); // decoding may fail before its first frame
+  let cv;
+  const out={};
   const [cap,limit]=({fast:[720,12],balanced:[1080,22],accurate:[1440,32],ultra:[2160,44]})[j.quality];
   const k=Math.min(cap,Math.max(j.width,j.height))/Math.max(j.w,j.h);
   const w=Math.round(j.w*k),h=Math.round(j.h*k);
@@ -94,38 +158,70 @@ async function run(j,onFrame){
   for(const d of [1,-1]){
     const total=d>0?j.end-j.pivot:j.pivot-j.start;
     if(!total)continue;
-    const pass={recover:j.recover};
+    const pass={recover:j.recover,fps:j.fps};
     let last=resize(j.seed,k),prev=null,i=j.pivot,remaining=total+1;
     while(remaining){
-      const n=d>0?remaining:Math.min(remaining,Math.max(2,Math.floor(64000000/(w*h))));
+      const n=d>0?remaining:Math.min(remaining,Math.max(2,Math.floor(settings.reverseBytes/(w*h))));
       const start=d>0?i:i-n+1;
-      for await(const next of decode(j,w,h,start,n,d<0)){
+      for await(const next of decode(j,w,h,start,n,d<0,settings)){
+        if(!cv&&ready)cv=await ready;
         if(prev){
           const good=pass.good;
           const base=good?{...last,p:good.center,a:good.a,s:good.s}:last;
-          pass.flow=j.mode!=='corner'&&(!last.lost||j.recover!==false)?
+          pass.flow=!(pass.gap&&pass.course)&&j.mode!=='corner'&&(!last.lost||j.recover!==false)?
             flow(cv,good?good.image:prev,next,w,h,base,j.channels,limit):null;
           last=motion.advance(prev,next,w,h,last,j.mode,quality,j.channels,pass);
           out[i]=resize(last,1/k);
-          if(last.lost&&j.stop)out[i].halted=true;
+          // Edge overlap can bias the last few measurements before full loss.
+          if(pass.gap===1&&pass.entryFrames){
+            for(let n=1;n<=pass.entryFrames;n++){
+              const q=out[i-d*n];
+              if(!q)break;
+              q.searchCenter=out[i].searchCenter.map((x,m)=>x-n*pass.course[m]/k);
+              if(j.channels.position)q.p=q.searchCenter;
+              q.weak=true;
+            }
+          }
+          // Spread the measured endpoint error across the predicted segment.
+          // Leave the confidence flags intact for review in the panel.
+          if(!last.weak&&j.mode!=='corner'&&out[i-d]&&out[i-d].lost){
+            let count=0;
+            while(out[i-d*(count+1)]?.lost)count++;
+            count+=pass.entryFrames||0;
+            const prevSample=out[i-d],step=prevSample.vel;
+            const correction=out[i].searchCenter.map((x,m)=>x-prevSample.searchCenter[m]-step[m]);
+            for(let n=1;n<=count;n++){
+              const q=out[i-d*n],weight=1-n/(count+1);
+              if(!q)break;
+              q.searchCenter=q.searchCenter.map((x,m)=>x+weight*correction[m]);
+              if(j.channels.position)q.p=q.searchCenter;
+            }
+          }
           done++;
           const now=Date.now();
-          if(onFrame&&(now-lastUpdate>=50||remaining===1||Math.abs(i-j.pivot)===1||out[i].halted)){
+          if(onFrame&&(now-lastUpdate>=50||remaining===1||Math.abs(i-j.pivot)===1)){
             lastUpdate=now;
-            onFrame({done,i,q:out[i]});
+            onFrame({done,i,q:out[i],decoder:settings.gpu&&n>=48?"GPU":"CPU"});
           }
-          if(last.lost&&j.stop)break;
         }
         prev=next;i+=d;remaining--;
       }
-      if(last.lost&&j.stop)break;
     }
   }
   return out;
 }
 if(require.main===module){
   const file=process.argv[2];
-  run(JSON.parse(fs.readFileSync(file,'utf8')),packet=>console.log(JSON.stringify(packet))).then(out=>fs.writeFileSync(file+'.out',JSON.stringify(out)))
+  const job=JSON.parse(fs.readFileSync(file,'utf8'));
+  const send=packet=>console.log(JSON.stringify(packet));
+  async function main(){
+    try{os.setPriority(0,workflow.profile().priority);}catch(_){}
+    return run(job,send);
+  }
+  main().then(async out=>{
+    await fs.promises.writeFile(file+'.out',JSON.stringify(out));
+    send({complete:true});
+  })
     .catch(e=>{console.error(e.stack||e);process.exitCode=1;});
 }
 module.exports={run};

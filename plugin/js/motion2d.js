@@ -40,7 +40,7 @@
     return {a:model.angle,s:model.size,x:x-u*model.co+v*model.si,y:y-u*model.si-v*model.co,n};
   }
   // Normalized correlation with a coarse search followed by pixel and subpixel refinement.
-  function match(prev,next,w,h,p,r,target,quality,range,mask){
+  function match(prev,next,w,h,p,r,target,quality,range,mask,allow){
     const x=Math.round(p[0]),y=Math.round(p[1]);
     if(!mask)r=Math.min(r,x,y,w-x-1,h-y-1);
     if(r<4)return null;
@@ -57,6 +57,7 @@
       return a>=r&&b>=r&&a<w-r&&b<h-r;
     }
     function score(a,b){
+      if(allow&&!allow(a-cx,b-cy))return -1;
       if(!fits(a,b)){
         if(!mask)return -1;
         for(const offset of offsets){
@@ -88,6 +89,7 @@
         power-=total*total/count;
         for(let j=Math.max(r,cy-range);j<=Math.min(h-r-1,cy+range);j++){
           for(let i=Math.max(r,cx-range);i<=Math.min(w-r-1,cx+range);i++){
+            if(allow&&!allow(i-cx,j-cy))continue;
             const base=j*w+i;
             let sum=0,sq=0,dot=0;
             for(let k=0;k<n;k+=stride){
@@ -118,34 +120,120 @@
       return ratio>.35&&ratio<2.8;
     });
   }
-  // A pass owns only the first and most recent reliable frame, never the full clip.
+  // Estimate motion from measured positions only. Ignore a noisy final
+  // velocity at the edge of an obstruction if recent motion was steady.
+  function trajectory(samples){
+    const n=samples.length;
+    if(n<4)return null;
+    const mid=(n-1)/2,den=n*(n*n-1)/12;
+    const v=[0,1].map(d=>samples.reduce((sum,p,i)=>sum+(i-mid)*p[d],0)/den);
+    const speed=Math.hypot(...v);
+    if(speed<.35)return null;
+    // Frame-rate conversion can double a step every few frames. Fit the
+    // full cadence instead of treating the last short step as the speed.
+    const mean=n>=12?[0,1].map(d=>samples.reduce((sum,p)=>sum+p[d],0)/n):add(samples[0],v.map(x=>x*mid));
+    const err=Math.max(...samples.map((p,i)=>distance(p,add(mean,v.map(x=>x*(i-mid))))));
+    if(err<=Math.max(.8,speed*(n>=12 ? .42:.16)))return v;
+    return n>4?trajectory(samples.slice(n>8?-8:-4)):null;
+  }
+
+  // Constant-velocity Kalman filter. Both axes share a 2x2 covariance
+  // because the pixel noise model is isotropic. Keep the measured output
+  // independent of the predictor so the visible track has no filter lag.
+  function forecast(pass,center,vel,radius){
+    const k=pass.filter||(pass.filter={p:center,v:vel,xx:1,xv:0,vv:radius*radius,hits:0});
+    const gap=pass.gap;
+    const noise=clamp(radius*.055,.6,3)**2;
+    k.xx+=2*k.xv+k.vv+noise*.25;
+    k.xv+=k.vv+noise*.5;
+    k.vv+=noise;
+    if(!gap){
+      pass.entryFrames=0;
+      const v=pass.recover===false?null:trajectory(pass.samples);
+      if(v){
+        pass.course=v;
+        pass.departure=center;
+        pass.age=0;
+      }else if(pass.course&&++pass.age>5)pass.course=null;
+    }
+    if(pass.course){
+      const horizon=clamp(Math.round((Number(pass.fps)||30)*4),48,360);
+      if(gap>=horizon)k.v=[0,0];
+      else if(gap){
+        k.v=pass.course;
+        k.p=pass.departure.map((x,i)=>x+(gap+pass.age)*pass.course[i]);
+      }
+    }else if(gap>=8)k.v=k.v.map(v=>gap<14?v*.6:0);
+    k.p=add(k.p,k.v);
+    return k;
+  }
+  function correct(k,p,weak){
+    const residual=delta(p,k.p);
+    const variance=k.xx+(weak?9:.36);
+    const kp=k.xx/variance,kv=k.xv/variance;
+    k.p=add(k.p,residual.map(v=>kp*v));
+    k.v=add(k.v,residual.map(v=>kv*v));
+    k.vv-=kv*k.xv;
+    k.xv*=1-kp;
+    k.xx*=1-kp;
+    if(!weak)k.hits++;
+  }
+
+  // Keep a bounded set of reference frames per direction.
   function advance(prev,next,w,h,last,mode,quality,channels,pass={}){
     const center=last.searchCenter||last.p,vel=last.vel||[0,0];
     if(!pass.origin){
       pass.origin=pass.good={image:prev,center,c:last.c,a:last.a,s:last.s};
       pass.gap=0;
+      pass.samples=[center];
     }
-    const gap=pass.gap, travel=gap<4?vel:[0,0];
-    const predicted=add(center,travel);
+    const gap=pass.gap;
     const radius=Math.max(1,Math.round(Number(last.reach)|| (quality==='accurate'?36:quality==='fast'?10:20)));
-    const reach=radius+(pass.recover===false?0:Math.min(gap,3)*Math.ceil(radius/2));
-    const flow=pass.flow;
-    const guided=flow&&Math.max(Math.abs(flow.x-predicted[0]),Math.abs(flow.y-predicted[1]))<=reach;
+    const k=forecast(pass,center,vel,radius);
+    const predicted=k.p.map((v,i)=>clamp(v,0,(i?h:w)-1));
+    const travel=delta(predicted,center);
+    const uncertainty=Math.sqrt(k.xx),speed=Math.hypot(...k.v);
+    const adaptive=Math.ceil(radius*.48+speed*.85+uncertainty*2);
+    const reach=pass.recover===false?radius:clamp(adaptive,k.hits<2?radius:Math.ceil(radius*.6),2*radius);
+    // A nearby copy can be a better pixel match than the moving target.
+    // After a loss, limit the innovation until the trajectory becomes uncertain.
+    const gate=gap&&k.hits>=3?Math.min(reach,Math.max(6,radius*.32+2*uncertainty)):reach;
+    // Keep the search wider along the direction of travel than across it.
+    // In particular, reject copies in nearby lanes before choosing the best peak.
+    const course=pass.course;
+    const length=course&&Math.hypot(...course);
+    const across=Math.min(gate,Math.max(4,last.r*last.s*.4)+gap*.24);
+    const along=Math.min(gate,Math.max(6,length*.8)+gap*(.5+length*.15));
+    const corridor=gap&&course&&mode!=='corner'?(dx,dy)=>
+      Math.abs(dx*course[1]-dy*course[0])<=across*length&&
+      Math.abs(dx*course[0]+dy*course[1])<=along*length:null;
+    const flow=gap&&course?null:pass.flow;
+    const guided=flow&&distance([flow.x,flow.y],predicted)<=gate;
     const guess=guided?[flow.x,flow.y]:predicted;
     function locate(source,from,to,r,range){
       const mask=last.region&&mode!=='corner'?(x,y)=>inside(last.region,source, last.r,x,y):null;
-      const t=match(source.image,next,w,h,from,r,to,quality,range,mask);
+      const t=match(source.image,next,w,h,from,r,to,quality,range,mask,range>3?corridor:null);
       if(!t||t.score<(gap ? .76 : .64))return null;
       // Reject a candidate that leads back to a different detail.
       const back=match(next,source.image,w,h,t.p,r,from,quality,3,mask?((x,y)=>mask(x-t.p[0]+from[0],y-t.p[1]+from[1])):null);
       return back&&distance(back.p,from)<1.5?t:null;
     }
     function anchored(from,original,to,r){
-      const range=guided?Math.min(5,reach):reach;
-      const hit=locate(pass.good,from,to,r,range);
+      const range=guided?Math.min(5,Math.floor(gate)):Math.ceil(corridor?Math.hypot(across,along):gate);
+      // At the entrance the most recent template may already be mostly
+      // obstruction. Reacquire against a clean view from before the overlap.
+      if(corridor){
+        const clean=pass.clean||pass.origin;
+        const candidate=locate(clean,clean.center,predicted,r,range);
+        if(candidate||clean===pass.origin)return candidate;
+        return locate(pass.origin,original,predicted,r,range);
+      }
+      let hit=locate(pass.good,from,to,r,range);
+      if(!hit&&guided)hit=locate(pass.good,from,predicted,r,Math.floor(gate));
+      if(!hit&&!guided&&!gap&&reach<radius)hit=locate(pass.good,from,to,r,radius);
       const local=hit&&hit.score>=.68?hit:null;
       if(pass.good===pass.origin||pass.recover===false)return local;
-      const fixed=locate(pass.origin,original,local?local.p:to,r,local?3:range);
+      const fixed=locate(pass.origin,original,local?local.p:guided?predicted:to,r,local?3:range);
       if(fixed&&fixed.score>=.78&&(!local||fixed.score>=local.score-.13))return fixed;
       return local;
     }
@@ -153,7 +241,7 @@
     if(!next.some(value=>value!==next[0])){
       if(mode==='corner')c=c.map(q=>add(q,travel));
     }else if(mode==='corner'){
-      const expected=c.map((q,i)=>add(q,gap<4&&pass.speeds?pass.speeds[i]:travel));
+      const expected=c.map((q,i)=>add(q,!gap&&pass.speeds?pass.speeds[i]:travel));
       const hits=expected.map((q,i)=>anchored(pass.good.c[i],pass.origin.c[i],q,12));
       const found=hits.filter(Boolean);
       if(found.length>=3){
@@ -176,7 +264,8 @@
       // Prefer the selected detail over a stationary border around it.
       const inner=last.region?r:Math.max(6,Math.round(r*.65));
       let t=anchored(pass.good.center,pass.origin.center,guess,inner);
-      if(guided&&(!t||distance(t.p,guess)<2||t.score<.8)){
+      const verified=guided&&(flow.appearance>= (gap ? .62:.42) || (t&&distance(t.p,guess)<2));
+      if(verified&&(!t||distance(t.p,guess)<2||t.score<.8)){
         p=guess;accepted=true;
         if(mode==='similarity'){a=pass.good.a+flow.a;s=pass.good.s*flow.s;}
         if(t&&distance(t.p,p)<1.5&&t.score>.92)p=p.map((v,i)=>v*.75+t.p[i]*.25);
@@ -202,7 +291,7 @@
             if(!m||m.n<Math.max(4,pairs.length*.55)||Math.abs(m.a)>.55)return null;
             return {p:[m.x,m.y],a:angle+m.a,s:size*m.s,n:m.n};
           }
-          let model=estimate(pass.good,p,a,s,t?Math.min(radius,Math.ceil(r*.3)+3):reach);
+          let model=estimate(pass.good,p,a,s,t?Math.min(radius,Math.ceil(r*.3)+3):Math.floor(gate));
           if(model&&pass.good!==pass.origin){
             const fixed=estimate(pass.origin,model.p,model.a,model.s,3);
             if(fixed&&fixed.n>=6&&distance(fixed.p,model.p)<3)model=fixed;
@@ -213,17 +302,55 @@
         }
       }
     }
+    // A partially covered vehicle can produce a convincing stationary flow
+    // on the bridge. Require independent texture support for an abrupt stop.
+    const abrupt=course&&mode!=='corner'&&!gap&&length>1&&
+      distance(p,center)<length*.4;
+    const outside=gap&&corridor&&!corridor(...delta(p,predicted));
+    if(accepted&&(outside||(gap&&k.hits>=3&&distance(p,predicted)>gate)||
+      (abrupt&&!locate(pass.origin,pass.origin.center,p,Math.max(4,Math.round(last.r)),2)))){
+
+      accepted=false;p=predicted;a=last.a;s=last.s;
+      c=mode==='corner'?last.c.map(q=>add(q,travel)):last.c;
+      pass.speeds=null;
+    }
     if(accepted){
-      if(!weak)pass.good={image:next,center:p,c,a,s};
+      if(gap){
+        // Reset the covariance after a gap so the first measured correction
+        // does not turn into a spurious burst of velocity.
+        pass.samples=[];
+        pass.course=null;
+        if(course)pass.filter={p,v:course,xx:.36,xv:0,vv:1,hits:k.hits};
+      }
+      if(pass.filter===k)correct(k,p,weak);
+      if(weak)pass.samples=[];
+      else{
+        pass.samples.push(p);
+        if(pass.samples.length>20)pass.samples.shift();
+      }
+      if(!weak){
+        pass.good={image:next,center:p,c,a,s};
+        if(gap)pass.snapshot=null;
+        if(!pass.snapshot||++pass.interval>=12){
+          pass.clean=pass.snapshot||pass.origin;
+          pass.snapshot=pass.good;
+          pass.interval=0;
+        }
+      }
       pass.gap=0;
     }else{
+      if(course&&!gap&&mode!=='corner'){
+        p=pass.departure.map((x,i)=>clamp(x+(1+pass.age)*course[i],0,(i?h:w)-1));
+        pass.entryFrames=pass.age;
+      }
+      k.p=p;
       pass.gap++;
       weak=true;
       p=[clamp(p[0],0,w-1),clamp(p[1],0,h-1)];
     }
     const keepPosition=mode==='corner'||!channels||channels.position;
     return {anchor:last.anchor,region:last.region,reach:last.reach,lost:!accepted,p:keepPosition?p:last.p,a,s,c,r:last.r,weak,
-      searchCenter:p,vel:accepted?delta(p,center):travel};
+      searchCenter:p,vel:delta(p,center)};
   }
   function smooth(samples,ref){
     return samples.map((f,i)=>{
