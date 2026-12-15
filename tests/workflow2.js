@@ -30,6 +30,33 @@ function run(){
     });
   });
 }
+function stopRun(){
+  const stopFile=file+'.stop';
+  job.stopFile=stopFile;
+  for(const suffix of ['', '.out', '.stop'])fs.rmSync(file+suffix,{force:true});
+  fs.writeFileSync(file,JSON.stringify(job));
+  return new Promise((resolve,reject)=>{
+    const proc=cp.spawn(process.execPath,[path.join(root,'engine','track2d.js'),file],{windowsHide:true});
+    let stopSent=false,complete=false,err='';
+    const timeout=setTimeout(()=>proc.kill(),30000);
+    proc.on('error',reject);
+    proc.stderr.on('data',b=>err+=b);
+    require('readline').createInterface({input:proc.stdout}).on('line',line=>{
+      const packet=JSON.parse(line);
+      if(packet.complete)complete=true;
+      if(packet.q&&!stopSent){
+        stopSent=true;
+        fs.writeFileSync(stopFile,'stop');
+      }
+    });
+    proc.on('close',code=>{
+      clearTimeout(timeout);
+      if(!stopSent||complete||code===0)return reject(Error(err||'Tracking did not stop after the stop signal.'));
+      if(fs.existsSync(file+'.out'))return reject(Error('Stopped tracking wrote a partial result file.'));
+      resolve();
+    });
+  });
+}
 async function waitUntilGone(folder){
   const until=Date.now()+4000;
   while(fs.existsSync(folder)&&Date.now()<until)await new Promise(resolve=>setTimeout(resolve,50));
@@ -43,6 +70,8 @@ async function waitUntilGone(folder){
   assert.equal(Object.keys(first.out).length,37);
   assert.deepStrictEqual(second.out,first.out,'retracking the same source should produce a fresh equivalent result');
   assert(first.out[5]&&first.out[42]&&!first.out[4]&&!first.out[43]&&!first.out[12]);
+  await stopRun();
+  delete job.stopFile;
   const GB=1024**3;
   assert(store.profile(8*GB,GB,4).reverseBytes<store.profile(32*GB,12*GB,12).reverseBytes);
   const folder=store.temporary();
@@ -58,7 +87,7 @@ async function waitUntilGone(folder){
   const abandoned=store.temporary();
   store.close(process.execPath);
   await waitUntilGone(abandoned);
-  console.log('PASS: fresh 2D retracks, no pause/cache protocol, RAM profile, temporary cleanup');
+  console.log('PASS: fresh 2D retracks, responsive stop signal, no pause/cache protocol, temporary cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>{
   if(path.dirname(scratch)===os.tmpdir()&&path.basename(scratch).startsWith('ot-session-check-'))fs.rmSync(scratch,{recursive:true,force:true});
 });

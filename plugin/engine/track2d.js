@@ -5,6 +5,21 @@ const {loadCV}=require('./tracker');
 const motion=require('../js/motion2d');
 const workflow=require('./workflow2');
 const os=require('os');
+let stopRequested=false,activeDecoder=null;
+function checkStop(){if(stopRequested)throw Error('Tracking stopped.');}
+function watchStopFile(file){
+  if(!file)return()=>{};
+  const timer=setInterval(()=>{
+    if(stopRequested)return;
+    try{
+      if(fs.existsSync(file)){
+        stopRequested=true;
+        if(activeDecoder&&activeDecoder.exitCode===null)activeDecoder.kill();
+      }
+    }catch(_){}
+  },80);
+  return()=>clearInterval(timer);
+}
 
 // Work in a cropped area. Never allocate full-frame optical flow pyramids for small targets.
 function flow(cv,before,after,w,h,q,channels,limit){
@@ -90,6 +105,7 @@ async function* decode(j,w,h,start,n,reverse,settings){
       }
       return;
     }catch(err){
+      if(stopRequested)throw err;
       settings.gpu=false;
       if(emitted===n)throw err;
     }
@@ -97,6 +113,7 @@ async function* decode(j,w,h,start,n,reverse,settings){
   yield* frames(j,w,h,reverse?start:start+emitted,n-emitted,reverse,settings.threads,false,settings.notify);
 }
 async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
+  checkStop();
   const seek=Math.max(0,start-Math.ceil(j.fps));
   const trim='trim=start_frame='+(start-seek)+':end_frame='+(start-seek+n);
   const report=reverse&&notify&&n>8;
@@ -105,6 +122,7 @@ async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
   const proc=spawn(j.ffmpeg,['-hide_banner','-nostats','-v',report?'info':'error',...(gpu?['-hwaccel','d3d11va']:[]),'-threads',String(threads),'-ss',String(j.inSec+seek/j.fps),
     '-i',j.input,'-an','-filter_threads','1','-vf',filter,'-frames:v',String(n),
     '-threads','1','-pix_fmt','gray','-f','rawvideo','pipe:1'],{windowsHide:true});
+  activeDecoder=proc;
   const closed=new Promise(resolve=>proc.once('close',resolve));
   let error='',offset=0,frame=Buffer.allocUnsafe(w*h);
   let lastReport=0,partial='';
@@ -124,6 +142,7 @@ async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
   proc.on('error',e=>error=e.message);
   try{
     for await(const chunk of proc.stdout){
+      checkStop();
       for(let i=0;i<chunk.length;){
         const size=Math.min(chunk.length-i,frame.length-offset);
         chunk.copy(frame,offset,i,i+size);i+=size;offset+=size;
@@ -132,8 +151,13 @@ async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
         }
       }
     }
+    checkStop();
     if(n)throw Error(error||'Source ended before the selected range.');
-  }finally{proc.kill();await closed;}
+  }finally{
+    if(activeDecoder===proc)activeDecoder=null;
+    if(proc.exitCode===null&&proc.signalCode===null)proc.kill();
+    await closed;
+  }
 }
 function resize(q,k){
   const xy=p=>p&&p.map(x=>x*k);
@@ -141,6 +165,7 @@ function resize(q,k){
     searchCenter:xy(q.searchCenter),vel:xy(q.vel)};
 }
 async function run(j,onFrame){
+  checkStop();
   const settings=workflow.profile();
   settings.gpu=process.platform==='win32'&&Math.max(j.width,j.height)>=1920&&j.gpu!==false;
   settings.notify=onFrame;
@@ -161,9 +186,11 @@ async function run(j,onFrame){
     const pass={recover:j.recover,fps:j.fps};
     let last=resize(j.seed,k),prev=null,i=j.pivot,remaining=total+1;
     while(remaining){
+      checkStop();
       const n=d>0?remaining:Math.min(remaining,Math.max(2,Math.floor(settings.reverseBytes/(w*h))));
       const start=d>0?i:i-n+1;
       for await(const next of decode(j,w,h,start,n,d<0,settings)){
+        checkStop();
         if(!cv&&ready)cv=await ready;
         if(prev){
           const good=pass.good;
@@ -214,14 +241,13 @@ if(require.main===module){
   const file=process.argv[2];
   const job=JSON.parse(fs.readFileSync(file,'utf8'));
   const send=packet=>console.log(JSON.stringify(packet));
-  async function main(){
-    try{os.setPriority(0,workflow.profile().priority);}catch(_){}
-    return run(job,send);
-  }
+  const stopWatching=watchStopFile(job.stopFile);
+  async function main(){try{os.setPriority(0,workflow.profile().priority);}catch(_){}return run(job,send);}
   main().then(async out=>{
     await fs.promises.writeFile(file+'.out',JSON.stringify(out));
     send({complete:true});
   })
-    .catch(e=>{console.error(e.stack||e);process.exitCode=1;});
+    .catch(e=>{console.error(e.stack||e);process.exitCode=1;})
+    .finally(stopWatching);
 }
 module.exports={run};

@@ -7,7 +7,7 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   const channels={position:true,rotation:false,scale:false,perspective:false};
   const prefs=window.otPreferences;
   let effect=prefs.get('output2')!=='motion';
-  let mode='point',busy=false,loading=false,stopped=false,child,version=0,weak=[];
+  let mode='point',busy=false,loading=false,stopped=false,child,version=0,weak=[],activeStopFile=null;
   for(const key of Object.keys(channels)){
     const saved=prefs.get('channel2.'+key);
     if(typeof saved==='boolean')channels[key]=saved;
@@ -134,11 +134,13 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     $('output2').hidden=!results&&!undo;
     $('undo2').hidden=!undo;
     $('scrub2').hidden=!count;
-    $('track2').textContent=selected.length===1?'Track '+selected[0].textContent.trim():
+    $('track2').textContent=analyzing?'Stop':results?'Track again':selected.length===1?'Track '+selected[0].textContent.trim():
       selected.length?'Track selected properties':'Track';
-    if(results)$('track2').textContent='Track again';
-    $('track2').disabled=busy||!count||!selected.length;
-    $('track2').hidden=analyzing;
+    $('track2').disabled=analyzing?false:busy||!count||!selected.length;
+    $('track2').hidden=false;
+    $('track2').classList.toggle('is-stopping',analyzing);
+    $('track2').title=analyzing?'Stop tracking. You can start another run afterward.':'Track from the current frame in the chosen direction';
+    $('track2').setAttribute('aria-label',analyzing?'Stop tracking':$('track2').textContent);
     $('paste2').disabled=busy||!results||!hasOutput;
     $('paste2').title=$('layers2').value==='selection'?'Paste motion onto overlapping clips selected in Premiere':'Paste motion onto the chosen overlay';
     $('stabilize2').disabled=busy||!results||!hasOutput;
@@ -175,9 +177,15 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       requestAnimationFrame(()=>setTimeout(()=>{clearTimeout(timer);resolve();},0));
     });
   }
-  function cancelJob(){
+  function cancelJob(notify=false){
     stopped=true;
-    if(child)child.kill();
+    if(activeStopFile)try{fs.writeFileSync(activeStopFile,'stop');}catch(_){}
+    if(child){
+      const active=child;
+      const fallback=setTimeout(()=>{if(child===active)active.kill();},1500);
+      active.once('close',()=>clearTimeout(fallback));
+    }
+    if(notify)message('Tracking stopped. You can start again.');
   }
   async function run(fn){
     if(busy)return;
@@ -554,10 +562,12 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   let analyzing=false;
   async function analyze(list,seed,start,end,pivot){
     const job=path.join(dir,'job-'+(++jobNumber)+'.json');
+    const stopFile=job+'.stop';
+    activeStopFile=stopFile;
     const payload={seed,start,end,pivot,mode,channels,quality:$('quality2').value,
       recover:true,w:cv.width,h:cv.height,
       width:meta.width,height:meta.height,ffmpeg:meta.ffmpeg,input:src.mediaPath,
-      fps:src.fps,inSec:Number(src.srcInSec)||0};
+      fps:src.fps,inSec:Number(src.srcInSec)||0,stopFile};
     // Decode only the newest queued preview so the panel never builds a frame backlog.
     let active=true,reading=false,queued=null,pending='',lastPreviewAt=0;
     async function preview(packet){
@@ -651,7 +661,8 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
         list[i]=q;
       }
     }finally{
-      for(const file of [job,job+'.out'])fs.unlink(file,()=>{});
+      for(const file of [job,job+'.out',stopFile])fs.unlink(file,()=>{});
+      if(activeStopFile===stopFile)activeStopFile=null;
       analyzing=false;
       $('mode2').textContent='Tracker 2D';
       active=false;queued=null;liveFrame=null;child=null;
@@ -818,7 +829,7 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   $('prev2').onclick=()=>seek((seekTarget===null?frame:seekTarget)-1);
   $('next2').onclick=()=>seek((seekTarget===null?frame:seekTarget)+1);
 
-  $('track2').onclick=()=>run(track);
+  $('track2').onclick=()=>analyzing?cancelJob(true):run(track);
   $('weak2').onclick=()=>seek(weak.find(i=>i>frame)||weak[0]);
   $('blur2').onchange=()=>{$('shutterRow2').hidden=!$('blur2').checked;};
   $('shutter2').onchange=(event)=>{
@@ -856,7 +867,7 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     mode=next;
     controls();draw();
   });
-  window.addEventListener('beforeunload',()=>{stopPreview();if(child)child.kill();});
+  window.addEventListener('beforeunload',()=>{stopPreview();if(analyzing)cancelJob();else if(child)child.kill();});
   for(const id of Object.values(outputFields))$(id).onchange=controls;
   if(prefs.get('quality2')==='smooth'){
     prefs.set('quality2','balanced');prefs.set('smooth2',true);
