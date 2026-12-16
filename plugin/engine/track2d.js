@@ -3,6 +3,7 @@ const fs=require('fs');
 const {spawn}=require('child_process');
 const {loadCV}=require('./tracker');
 const motion=require('../js/motion2d');
+const f32=require('./tracker2d_f32');
 const workflow=require('./workflow2');
 const os=require('os');
 let stopRequested=false,activeDecoder=null;
@@ -37,7 +38,10 @@ function flow(cv,before,after,w,h,q,channels,limit){
     return m;
   }
   try{
-    const a=crop(before),b=crop(after),mask=mat(H,W,cv.CV_8UC1);
+    const a=crop(before),b=crop(after),aBlur=mat(),bBlur=mat(),mask=mat(H,W,cv.CV_8UC1);
+    const blurK=extent>=14?5:3, blurSig=blurK===5?1.0:0.85;
+    cv.GaussianBlur(a,aBlur,new cv.Size(blurK,blurK),blurSig,0,cv.BORDER_DEFAULT);
+    cv.GaussianBlur(b,bBlur,new cv.Size(blurK,blurK),blurSig,0,cv.BORDER_DEFAULT);
     const data=mask.data,src={center:q.p,s:q.s,a:q.a};
     data.fill(0);
     // Fill axis-aligned selection rows without redoing trig at each pixel.
@@ -51,42 +55,86 @@ function flow(cv,before,after,w,h,q,channels,limit){
           if(motion.inside(z,src,q.r,i+x,j+y))data[j*W+i]=255;
       }
     }
-    const detector=new cv.GFTTDetector(limit,.012,4,3,false,.04),kp=new cv.KeyPointVector();
+    const maxPts=Math.max(32,limit||56);
+    const minDist=Math.max(3,Math.floor(extent/7));
+    const detector=new cv.GFTTDetector(maxPts,.003,minDist,3,false,.04),kp=new cv.KeyPointVector();
     mats.push(detector,kp);
-    detector.detect(a,kp,mask);
-    const pts=mat(kp.size(),1,cv.CV_32FC2);
+    detector.detect(aBlur,kp,mask);
+    const coords=[];
     for(let i=0;i<kp.size();i++){
-      const p=kp.get(i).pt;
-      pts.data32F[2*i]=p.x;pts.data32F[2*i+1]=p.y;
+      const pt=kp.get(i).pt;
+      coords.push([pt.x,pt.y]);
     }
-    if(pts.rows<4)return null;
+    // Blurry targets may lack sharp Harris corners; add an interior grid so LK can track soft gradients.
+    if(coords.length<12){
+      const step=Math.max(3,Math.floor(extent/3));
+      for(let j=Math.max(1,Math.floor(cy-y-extent));j<H-1&&j<=cy-y+extent&&coords.length<24;j+=step){
+        for(let i=Math.max(1,Math.floor(cx-x-extent));i<W-1&&i<=cx-x+extent&&coords.length<24;i+=step){
+          if(!data[j*W+i])continue;
+          if(!coords.some(([px,py])=>Math.hypot(px-i,py-j)<Math.max(2,step*.5)))coords.push([i,j]);
+        }
+      }
+    }
+    if(coords.length<4)return null;
+    const pts=mat(coords.length,1,cv.CV_32FC2);
+    for(let i=0;i<coords.length;i++){
+      pts.data32F[2*i]=coords[i][0];pts.data32F[2*i+1]=coords[i][1];
+    }
     const out=mat(),back=mat(),s=mat(),t=mat(),e=mat(),f=mat();
-    const win=new cv.Size(17,17),crit=new cv.TermCriteria(3,24,.01);
-    cv.calcOpticalFlowPyrLK(a,b,pts,out,s,e,win,3,crit,0);
-    cv.calcOpticalFlowPyrLK(b,a,out,back,t,f,win,3,crit,0);
-    const pairs=[];
+    const winSide=extent>=28?23:19;
+    const win=new cv.Size(winSide,winSide),crit=new cv.TermCriteria(3,30,.005);
+    const vel=q.vel||[0,0];
+    const hasVel=Math.hypot(vel[0],vel[1])>.75;
+    let flags=0;
+    if(hasVel){
+      out.create(coords.length,1,cv.CV_32FC2);
+      for(let i=0;i<coords.length;i++){
+        out.data32F[2*i]=Math.max(0,Math.min(W-1,coords[i][0]+vel[0]));
+        out.data32F[2*i+1]=Math.max(0,Math.min(H-1,coords[i][1]+vel[1]));
+      }
+      flags=cv.OPTFLOW_USE_INITIAL_FLOW||4;
+    }
+    cv.calcOpticalFlowPyrLK(aBlur,bBlur,pts,out,s,e,win,4,crit,flags);
+    if(hasVel){
+      let ok=0;
+      for(let i=0;i<coords.length;i++)if(s.data[i]&&e.data32F[i]<=120)ok++;
+      if(ok<4)cv.calcOpticalFlowPyrLK(aBlur,bBlur,pts,out,s,e,win,4,crit,0);
+    }
+    cv.calcOpticalFlowPyrLK(bBlur,aBlur,out,back,t,f,win,4,crit,0);
+    const raw=[];
     for(let i=0;i<pts.rows;i++){
       const j=i*2,u=pts.data32F[j],v=pts.data32F[j+1];
-      if(!s.data[i]||!t.data[i]||e.data32F[i]>56||
-        Math.hypot(back.data32F[j]-u,back.data32F[j+1]-v)>1.1)continue;
-      pairs.push([[u+x-cx,v+y-cy],[out.data32F[j]+x,out.data32F[j+1]+y]]);
+      const ox=out.data32F[j],oy=out.data32F[j+1];
+      if(!s.data[i]||!t.data[i]||!Number.isFinite(ox)||!Number.isFinite(oy)||e.data32F[i]>120)continue;
+      const fb=Math.hypot(back.data32F[j]-u,back.data32F[j+1]-v);
+      if(fb<=5.5)raw.push({i,u,v,ox,oy,fb});
     }
+    if(raw.length<2)return null;
+    const fbs=raw.map(r=>r.fb).sort((m,n)=>m-n);
+    const medFB=fbs[fbs.length>>1];
+    const fbThresh=Math.max(1.2,Math.min(4.2,medFB*1.85));
+    const pairs=[];
+    for(const r0 of raw){
+      if(r0.fb<=fbThresh)pairs.push([[r0.u+x-cx,r0.v+y-cy],[r0.ox+x,r0.oy+y]]);
+    }
+    if(pairs.length<2)return null;
     const model=motion.fit(pairs,channels);
-    if(!model||model.n<Math.max(4,pts.rows*.45,pairs.length*.6)||Math.abs(model.a)>.5)return null;
-    // Compare masked texture after applying the estimated rotation and scale.
-    // A coherent flow on a passing foreground object alone is not sufficient.
+    const minInliers=pairs.length>=6?Math.max(4,pairs.length*.35):Math.min(pairs.length,3);
+    if(!model||model.n<minInliers||Math.abs(model.a)>.5)return null;
+    // Compare smoothed masked texture after applying the estimated rotation and scale.
+    const aSmooth=aBlur.data,bSmooth=bBlur.data;
     const co=Math.cos(model.a)*model.s,si=Math.sin(model.a)*model.s;
     let n=0,sx=0,sy=0,xx=0,yy=0,xy=0;
     const step=Math.max(1,Math.floor(extent/12));
     for(let j=0;j<H;j+=step)for(let i=0;i<W;i+=step){
       if(!mask.data[j*W+i])continue;
       const dx=i+x-cx,dy=j+y-cy;
-      const X=model.x+co*dx-si*dy,Y=model.y+si*dx+co*dy;
-      if(X<0||Y<0||X>=w-1||Y>=h-1)continue;
-      const ix=Math.floor(X),iy=Math.floor(Y),u=X-ix,v=Y-iy,o=iy*w+ix;
-      const f=before[(j+y)*w+i+x];
-      const g=(1-v)*((1-u)*after[o]+u*after[o+1])+v*((1-u)*after[o+w]+u*after[o+w+1]);
-      n++;sx+=f;sy+=g;xx+=f*f;yy+=g*g;xy+=f*g;
+      const lx=model.x-x+co*dx-si*dy,ly=model.y-y+si*dx+co*dy;
+      if(lx<0||ly<0||lx>=W-1||ly>=H-1)continue;
+      const ix=Math.floor(lx),iy=Math.floor(ly),u=lx-ix,v=ly-iy,o=iy*W+ix;
+      const f0=aSmooth[j*W+i];
+      const g0=(1-v)*((1-u)*bSmooth[o]+u*bSmooth[o+1])+v*((1-u)*bSmooth[o+W]+u*bSmooth[o+W+1]);
+      n++;sx+=f0;sy+=g0;xx+=f0*f0;yy+=g0*g0;xy+=f0*g0;
     }
     model.appearance=n<12?0:(n*xy-sx*sy)/Math.sqrt(Math.max(1,(n*xx-sx*sx)*(n*yy-sy*sy)));
     return model;
@@ -96,35 +144,22 @@ function flow(cv,before,after,w,h,q,channels,limit){
 // Match preview timing: resample from the clip in-point before cutting the range.
 // For long reverse passes, seek with preroll and retain the original FPS grid.
 async function* decode(j,w,h,start,n,reverse,settings){
-  // If the driver rejects this codec, resume CPU decoding at the next unread frame.
-  let emitted=0;
-  if(settings.gpu&&n>=48){
-    try{
-      for await(const frame of frames(j,w,h,start,n,reverse,settings.threads,true,settings.notify)){
-        emitted++;yield frame;
-      }
-      return;
-    }catch(err){
-      if(stopRequested)throw err;
-      settings.gpu=false;
-      if(emitted===n)throw err;
-    }
-  }
-  yield* frames(j,w,h,reverse?start:start+emitted,n-emitted,reverse,settings.threads,false,settings.notify);
+  yield* frames(j,w,h,start,n,reverse,settings.threads,settings.notify,settings.color);
 }
-async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
+async function* frames(j,w,h,start,n,reverse,threads,notify,color){
   checkStop();
-  const seek=Math.max(0,start-Math.ceil(j.fps));
-  const trim='trim=start_frame='+(start-seek)+':end_frame='+(start-seek+n);
   const report=reverse&&notify&&n>8;
-  const filter='fps='+j.fps+(seek?':start_time=0':'')+','+trim+',setpts=PTS-STARTPTS,scale='+w+':'+h+
-    ',format=gray'+(report?',showinfo=checksum=0':'')+(reverse?',reverse':'');
-  const proc=spawn(j.ffmpeg,['-hide_banner','-nostats','-v',report?'info':'error',...(gpu?['-hwaccel','d3d11va']:[]),'-threads',String(threads),'-ss',String(j.inSec+seek/j.fps),
-    '-i',j.input,'-an','-filter_threads','1','-vf',filter,'-frames:v',String(n),
-    '-threads','1','-pix_fmt','gray','-f','rawvideo','pipe:1'],{windowsHide:true});
+  const startSec=Math.max(0,j.inSec+start/j.fps);
+  const pixFmt=color?'yuvj420p':'gray';
+  const filter='fps='+j.fps+(reverse?',trim=end_frame='+n+',reverse':'')+',scale='+w+':'+h+
+    ':flags=bilinear,format='+pixFmt+(report?',showinfo=checksum=0':'');
+  const proc=spawn(j.ffmpeg,['-hide_banner','-nostats','-v',report?'info':'error','-threads',String(threads),'-ss',startSec.toFixed(6),
+    '-i',j.input,'-an','-vf',filter,'-frames:v',String(n),
+    '-pix_fmt',pixFmt,'-f','rawvideo','pipe:1'],{windowsHide:true});
   activeDecoder=proc;
   const closed=new Promise(resolve=>proc.once('close',resolve));
-  let error='',offset=0,frame=Buffer.allocUnsafe(w*h);
+  const frameSize=color?(w*h*3)>>1:w*h;
+  let error='',offset=0,frame=Buffer.allocUnsafe(frameSize);
   let lastReport=0,partial='';
   if(report)notify({buffered:0,batch:n});
   proc.stderr.on('data',b=>{
@@ -147,7 +182,7 @@ async function* frames(j,w,h,start,n,reverse,threads,gpu,notify){
         const size=Math.min(chunk.length-i,frame.length-offset);
         chunk.copy(frame,offset,i,i+size);i+=size;offset+=size;
         if(offset===frame.length){
-          yield frame;n--;offset=0;frame=Buffer.allocUnsafe(w*h);
+          yield frame;n--;offset=0;frame=Buffer.allocUnsafe(frameSize);
         }
       }
     }
@@ -164,75 +199,82 @@ function resize(q,k){
   return {...q,p:xy(q.p),c:q.c.map(xy),r:q.r*k,reach:q.reach*k,
     searchCenter:xy(q.searchCenter),vel:xy(q.vel)};
 }
+function packPreview(bytes,w,h,color){
+  const step=Math.max(1,Math.ceil(Math.max(w,h)/360));
+  const pw=Math.max(2,Math.floor(w/step)&~1),ph=Math.max(2,Math.floor(h/step)&~1);
+  if(!color){
+    const out=Buffer.allocUnsafe(pw*ph);
+    for(let y=0,k=0;y<ph;y++){
+      const row=Math.min(h-1,y*step)*w;
+      for(let x=0;x<pw;x++,k++)out[k]=bytes[row+Math.min(w-1,x*step)];
+    }
+    return {luma:out.toString('base64'),pw,ph};
+  }
+  const cw=pw>>1,ch=ph>>1,hw=w>>1,hh=h>>1,ySize=w*h,uvSize=hw*hh;
+  const out=Buffer.allocUnsafe(pw*ph+cw*ch*2);
+  let k=0;
+  for(let y=0;y<ph;y++){
+    const row=Math.min(h-1,y*step)*w;
+    for(let x=0;x<pw;x++,k++)out[k]=bytes[row+Math.min(w-1,x*step)];
+  }
+  for(const base of [ySize,ySize+uvSize]){
+    for(let y=0;y<ch;y++){
+      const row=base+Math.min(hh-1,y*step)*hw;
+      for(let x=0;x<cw;x++,k++)out[k]=bytes[row+Math.min(hw-1,x*step)];
+    }
+  }
+  return {yuv:out.toString('base64'),pw,ph};
+}
 async function run(j,onFrame){
   checkStop();
   const settings=workflow.profile();
-  settings.gpu=process.platform==='win32'&&Math.max(j.width,j.height)>=1920&&j.gpu!==false;
+  settings.gpu=false;
+  settings.color=Boolean(j.previewStream);
   settings.notify=onFrame;
-  // Start decoding before loading the vision runtime. Both can initialize
-  // concurrently without blocking the CEP renderer.
-  const ready=j.mode==='corner'?null:Promise.resolve().then(loadCV);
-  if(ready)ready.catch(()=>{}); // decoding may fail before its first frame
-  let cv;
   const out={};
-  const [cap,limit]=({fast:[720,12],balanced:[1080,22],accurate:[1440,32],ultra:[2160,44]})[j.quality];
+  const [cap,limit]=({fast:[720,60],balanced:[960,80],accurate:[1280,100],ultra:[1600,120]})[j.quality];
   const k=Math.min(cap,Math.max(j.width,j.height))/Math.max(j.w,j.h);
-  const w=Math.round(j.w*k),h=Math.round(j.h*k);
+  const w=Math.max(2,Math.round(j.w*k/2)*2),h=Math.max(2,Math.round(j.h*k/2)*2);
   const quality=j.quality==='ultra'?'accurate':j.quality;
-  let done=0,lastUpdate=0;
+  let done=0,lastUpdate=0,trailBatch=[];
   for(const d of [1,-1]){
     const total=d>0?j.end-j.pivot:j.pivot-j.start;
     if(!total)continue;
-    const pass={recover:j.recover,fps:j.fps};
+    const pass={recover:j.recover,fps:j.fps,f32Active:true};
     let last=resize(j.seed,k),prev=null,i=j.pivot,remaining=total+1;
+    const f32Pass=f32.createPassTracker(w,h,resize(j.seed,k),j.mode,j.channels,limit);
     while(remaining){
       checkStop();
-      const n=d>0?remaining:Math.min(remaining,Math.max(2,Math.floor(settings.reverseBytes/(w*h))));
+      const maxRev=done===0?24:64;
+      const n=d>0?remaining:Math.min(remaining,maxRev,Math.max(2,Math.floor(settings.reverseBytes/(w*h))));
       const start=d>0?i:i-n+1;
-      for await(const next of decode(j,w,h,start,n,d<0,settings)){
+      for await(const raw of decode(j,w,h,start,n,d<0,settings)){
         checkStop();
-        if(!cv&&ready)cv=await ready;
+        const next=settings.color?raw.subarray(0,w*h):raw;
         if(prev){
-          const good=pass.good;
-          const base=good?{...last,p:good.center,a:good.a,s:good.s}:last;
-          pass.flow=!(pass.gap&&pass.course)&&j.mode!=='corner'&&(!last.lost||j.recover!==false)?
-            flow(cv,good?good.image:prev,next,w,h,base,j.channels,limit):null;
+          pass.flow=f32Pass.step(prev,next,last);
           last=motion.advance(prev,next,w,h,last,j.mode,quality,j.channels,pass);
           out[i]=resize(last,1/k);
-          // Edge overlap can bias the last few measurements before full loss.
-          if(pass.gap===1&&pass.entryFrames){
-            for(let n=1;n<=pass.entryFrames;n++){
-              const q=out[i-d*n];
-              if(!q)break;
-              q.searchCenter=out[i].searchCenter.map((x,m)=>x-n*pass.course[m]/k);
-              if(j.channels.position)q.p=q.searchCenter;
-              q.weak=true;
-            }
-          }
-          // Spread the measured endpoint error across the predicted segment.
-          // Leave the confidence flags intact for review in the panel.
-          if(!last.weak&&j.mode!=='corner'&&out[i-d]&&out[i-d].lost){
-            let count=0;
-            while(out[i-d*(count+1)]?.lost)count++;
-            count+=pass.entryFrames||0;
-            const prevSample=out[i-d],step=prevSample.vel;
-            const correction=out[i].searchCenter.map((x,m)=>x-prevSample.searchCenter[m]-step[m]);
-            for(let n=1;n<=count;n++){
-              const q=out[i-d*n],weight=1-n/(count+1);
-              if(!q)break;
-              q.searchCenter=q.searchCenter.map((x,m)=>x+weight*correction[m]);
-              if(j.channels.position)q.p=q.searchCenter;
-            }
-          }
+          if(last.lost&&j.stop)out[i].halted=true;
           done++;
+          if(onFrame&&j.previewStream)trailBatch.push([i,out[i]]);
           const now=Date.now();
-          if(onFrame&&(now-lastUpdate>=50||remaining===1||Math.abs(i-j.pivot)===1)){
+          const minTick=j.previewStream?33:50;
+          if(onFrame&&(now-lastUpdate>=minTick||remaining===1||Math.abs(i-j.pivot)===1||out[i].halted)){
             lastUpdate=now;
-            onFrame({done,i,q:out[i],decoder:settings.gpu&&n>=48?"GPU":"CPU"});
+            const packet={done,i,q:out[i],decoder:'CPU'};
+            if(j.previewStream){
+              packet.trail=trailBatch;
+              trailBatch=[];
+              Object.assign(packet,packPreview(raw,w,h,true));
+            }
+            onFrame(packet);
           }
+          if(last.lost&&j.stop)break;
         }
         prev=next;i+=d;remaining--;
       }
+      if(last.lost&&j.stop)break;
     }
   }
   return out;
@@ -250,4 +292,4 @@ if(require.main===module){
     .catch(e=>{console.error(e.stack||e);process.exitCode=1;})
     .finally(stopWatching);
 }
-module.exports={run};
+module.exports={run,flow};

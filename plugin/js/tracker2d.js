@@ -7,13 +7,15 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   const channels={position:true,rotation:false,scale:false,perspective:false};
   const prefs=window.otPreferences;
   let effect=prefs.get('output2')!=='motion';
+  let posAxis=prefs.get('posAxis2');
+  if(!['both','x','y'].includes(posAxis))posAxis='both';
   let mode='point',busy=false,loading=false,stopped=false,child,version=0,weak=[],activeStopFile=null;
   for(const key of Object.keys(channels)){
     const saved=prefs.get('channel2.'+key);
     if(typeof saved==='boolean')channels[key]=saved;
   }
   const standardChannels=['position','rotation','scale'];
-  const outputFields={position:'writePosition2',rotation:'writeRotation2',scale:'writeScale2'};
+  const outputFields={position:'writePosition2',rotation:'writeRotation2',scale:'writeScale2',anchor:'writeAnchor2'};
   function normalizeChannels(){
     // Position is the base for all standard tracks, including older saved selections.
     channels.position=!channels.perspective;
@@ -24,6 +26,10 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     if(channels.perspective)return {...channels};
     const selected={perspective:false};
     for(const key of standardChannels)selected[key]=channels[key]&&$(outputFields[key]).checked;
+    selected.anchor=$(outputFields.anchor).checked;
+    selected.positionX=selected.position&&posAxis!=='y';
+    selected.positionY=selected.position&&posAxis!=='x';
+    selected.positionAxis=posAxis;
     return selected;
   }
   const trackingMode=()=>channels.perspective?'corner':channels.rotation||channels.scale?'similarity':'point';
@@ -109,13 +115,20 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     $('allFrames2').disabled=busy||(!lo&&hi===count-1);
     $('range2').textContent=(lo+1)+' – '+(hi+1);
     $('revert2').disabled=busy||!previous;
-    for(const id of ['in2','out2','both2','back2','forward2','direction2','smooth2'])$(id).disabled=busy;
+    for(const id of ['in2','out2','both2','back2','forward2','direction2','stopLost2','smooth2'])$(id).disabled=busy;
     $('region2').disabled=busy||mode==='corner';
     syncShape();
     const corner=mode==='corner';
     const selected=types.filter(button=>channels[button.dataset.type]);
     const output=outputChannels();
-    const hasOutput=Object.values(output).some(Boolean);
+    const hasOutput=Boolean(output.perspective||output.position||output.rotation||output.scale||output.anchor);
+    $('posAxisRow2').hidden=corner||!output.position;
+    for(const b of document.querySelectorAll('#posAxis2 button')){
+      const on=b.dataset.axis===posAxis;
+      b.classList.toggle('active',on);
+      b.setAttribute('aria-pressed',String(on));
+      b.disabled=busy&&!loading;
+    }
     $('destination2').hidden=corner;
     $('warpHint2').hidden=!corner;
     $('zoomWrap2').hidden=!output.scale;
@@ -125,6 +138,8 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       field.parentElement.hidden=!channels[key];
       field.disabled=busy;
     }
+    $(outputFields.anchor).parentElement.hidden=corner;
+    $(outputFields.anchor).disabled=busy;
     $('blurOptions2').hidden=corner||!effect;
     for(const id of ['motion2','effect2']){
       const active=(id==='effect2')===effect;
@@ -134,7 +149,8 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     $('output2').hidden=!results&&!undo;
     $('undo2').hidden=!undo;
     $('scrub2').hidden=!count;
-    $('track2').textContent=analyzing?'Stop':results?'Track again':selected.length===1?'Track '+selected[0].textContent.trim():
+    const singleLabel=selected.length===1?selected[0].textContent.trim():'';
+    $('track2').textContent=analyzing?'Stop':results?'Track again':selected.length===1?'Track '+singleLabel:
       selected.length?'Track selected properties':'Track';
     $('track2').disabled=analyzing?false:busy||!count||!selected.length;
     $('track2').hidden=false;
@@ -279,11 +295,10 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   // Generate only a small working set. Seek requests outside it use short
   // batches, with the same frame-rate grid as the tracking worker.
   function preparePreview(clip,probe,folder,i,n,warm=false){
-    const seek=Math.max(0,i-Math.ceil(clip.fps));
-    const filter='fps='+clip.fps+(seek?':start_time=0':'')+',trim=start_frame='+(i-seek)+
-      ',scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2';
+    const startSec=Math.max(0,(Number(clip.srcInSec)||0)+i/clip.fps);
+    const filter='fps='+clip.fps+',scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2';
     const args=['-hide_banner','-loglevel','error','-y','-filter_threads','1','-threads',String(settings.threads),
-      '-ss',String((Number(clip.srcInSec)||0)+seek/clip.fps),'-i',clip.mediaPath,'-an','-vf',filter,
+      '-ss',startSec.toFixed(6),'-i',clip.mediaPath,'-an','-vf',filter,
       '-pix_fmt','yuvj420p','-threads','1','-q:v','3','-frames:v',String(n),'-start_number',String(i),
       '-atomic_writing','1',path.join(folder,'f%d.jpg')];
     if(!warm&&!i&&folder!==dir)return execute(probe.ffmpeg,args);
@@ -344,6 +359,8 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       discard(undo);undo=null;
       setPasteTargets([]);
       cv.width=first.naturalWidth;cv.height=first.naturalHeight;
+      cv.style.aspectRatio=first.naturalWidth+' / '+first.naturalHeight;
+      cv.classList.toggle('is-portrait',first.naturalHeight>first.naturalWidth);
       $('source2').textContent=clip.name;$('source2').title=clip.name;
       cv.hidden=false;$('empty2').hidden=true;$('viewTools2').hidden=false;
       $('frame2').max=count-1;
@@ -359,7 +376,95 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       c:[[.3*w,.3*h],[.7*w,.3*h],[.7*w,.7*h],[.3*w,.7*h]]};
     draw();
   }
-  let liveFrame=null;
+  let liveFrame=null,liveTrail=null;
+  const liveCanvas=document.createElement('canvas');
+  const liveCtx=liveCanvas.getContext('2d');
+  let liveImageData=null;
+  function renderLiveFrame(packet){
+    const pw=packet&&packet.pw|0,ph=packet&&packet.ph|0;
+    if(pw<2||ph<2)return null;
+    if(liveCanvas.width!==pw||liveCanvas.height!==ph||!liveImageData){
+      liveCanvas.width=pw;liveCanvas.height=ph;
+      liveImageData=liveCtx.createImageData(pw,ph);
+    }
+    const rgba=liveImageData.data,nPx=pw*ph;
+    if(packet.yuv){
+      const cw=pw>>1,ch=ph>>1,uvOff=nPx,vOff=nPx+cw*ch;
+      const raw=Buffer.from(packet.yuv,'base64');
+      if(raw.length<nPx+cw*ch*2)return null;
+      for(let y=0;y<ph;y++){
+        const yRow=y*pw,uvRow=(y>>1)*cw;
+        for(let x=0;x<pw;x++){
+          const Y=raw[yRow+x];
+          const uvIdx=uvRow+(x>>1);
+          const U=raw[uvOff+uvIdx]-128;
+          const V=raw[vOff+uvIdx]-128;
+          let r=Y+((1436*V)>>10);
+          let gr=Y-((352*U+731*V)>>10);
+          let b=Y+((1815*U)>>10);
+          const px=(yRow+x)<<2;
+          rgba[px]=r<0?0:r>255?255:r;
+          rgba[px+1]=gr<0?0:gr>255?255:gr;
+          rgba[px+2]=b<0?0:b>255?255:b;
+          rgba[px+3]=255;
+        }
+      }
+    }else if(packet.luma){
+      const raw=Buffer.from(packet.luma,'base64');
+      if(raw.length<nPx)return null;
+      for(let idx=0,px=0;idx<nPx;idx++,px+=4){
+        const v=raw[idx];
+        rgba[px]=rgba[px+1]=rgba[px+2]=v;rgba[px+3]=255;
+      }
+    }else{
+      return null;
+    }
+    liveCtx.putImageData(liveImageData,0,0);
+    return liveCanvas;
+  }
+  function pointOf(item){
+    if(!item||item.untracked||item.lost)return null;
+    if(mode==='corner'&&Array.isArray(item.c)&&item.c.length===4){
+      return [(item.c[0][0]+item.c[1][0]+item.c[2][0]+item.c[3][0])*0.25,(item.c[0][1]+item.c[1][1]+item.c[2][1]+item.c[3][1])*0.25];
+    }
+    return Array.isArray(item.p)?item.p:null;
+  }
+  function drawTrail(list,unit){
+    if(!list)return;
+    g.save();
+    g.strokeStyle='rgba(255,255,255,.62)';
+    g.shadowColor='rgba(0,0,0,.65)';
+    g.shadowBlur=2*unit;
+    g.lineWidth=1.5*unit;
+    g.lineJoin='round';g.lineCap='round';
+    g.beginPath();
+    let penDown=false;
+    const pts=[];
+    for(let idx=0;idx<list.length;idx++){
+      const pt=pointOf(list[idx]);
+      if(!pt){penDown=false;continue;}
+      if(penDown)g.lineTo(pt[0],pt[1]);
+      else{g.moveTo(pt[0],pt[1]);penDown=true;}
+      pts.push([idx,pt[0],pt[1]]);
+    }
+    g.stroke();
+    // Mark keyframes/reference points along finished paths in the plugin's monochrome + cyan theme.
+    if(!liveFrame&&pts.length>1){
+      const strideVal=Number($('stride2').value)||0;
+      const step=strideVal>0?strideVal:Math.max(1,Math.round(pts.length/18));
+      for(let k=0;k<pts.length;k++){
+        const [idx,px,py]=pts[k];
+        if(idx===ref){
+          g.fillStyle='#49d9ff';
+          g.beginPath();g.arc(px,py,2.7*unit,0,Math.PI*2);g.fill();
+        }else if(k%step===0||k===pts.length-1){
+          g.fillStyle='rgba(255,255,255,.88)';
+          g.beginPath();g.arc(px,py,1.5*unit,0,Math.PI*2);g.fill();
+        }
+      }
+    }
+    g.restore();
+  }
   function draw(){
     if(!picture)return;
     const q=liveFrame?liveFrame.q:results?results[frame]:shape;
@@ -371,6 +476,7 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     g.setTransform(magnify,0,0,magnify,tx,ty);
     g.drawImage(liveFrame?liveFrame.img:picture,0,0,cv.width,cv.height);
     const unit=cv.width/(magnify*Math.max(1,cv.clientWidth));
+    drawTrail(liveFrame?liveTrail:results,unit);
     g.save();g.lineWidth=1.6*unit;g.strokeStyle=g.fillStyle=q.weak?'#d7a85f':'#ffffff';
     g.shadowColor='#000';g.shadowBlur=3*unit;
     const handle=(x,y)=>{g.fillStyle='#ffffff';g.fillRect(x-4*unit,y-4*unit,8*unit,8*unit);g.fillStyle=q.weak?'#d7a85f':'#ffffff';};
@@ -382,8 +488,18 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       const r=q.r*q.s;
       const z=q.region||region(),u=r*z.x,v=r*z.y;
       const [ax,ay]=q.anchor||[0,0];
-      g.save();g.translate(ax*q.s,ay*q.s);
-      g.strokeStyle='#49d9ff';g.beginPath();g.arc(0,0,5*unit,0,Math.PI*2);g.stroke();g.restore();
+      const movedAnchor=Math.hypot(ax,ay)>.5;
+      g.save();
+      if(movedAnchor){
+        g.save();g.strokeStyle='rgba(73,217,255,.72)';g.setLineDash([4*unit,3*unit]);
+        g.beginPath();g.moveTo(0,0);g.lineTo(ax*q.s,ay*q.s);g.stroke();g.restore();
+      }
+      g.translate(ax*q.s,ay*q.s);
+      g.strokeStyle='#49d9ff';g.beginPath();g.arc(0,0,5.5*unit,0,Math.PI*2);g.stroke();
+      if(movedAnchor){
+        g.beginPath();g.moveTo(-4*unit,0);g.lineTo(4*unit,0);g.moveTo(0,-4*unit);g.lineTo(0,4*unit);g.stroke();
+      }
+      g.restore();
       g.rotate(z.angle);
       g.beginPath();
       if(z.kind==='ellipse')g.ellipse(0,0,u,v,0,0,2*Math.PI);
@@ -443,7 +559,14 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     }
     if(e.button!==0)return;
     if((busy&&!loading)||!picture)return;
-    if(results&&mode!=='corner'&&e.ctrlKey){
+    const p=point(e),dist=q=>Math.hypot(q[0]-p[0],q[1]-p[1]);
+    const activeQ=results?results[frame]:shape;
+    const unit=cv.width/(Math.max(1,cv.clientWidth)*magnify);
+    const [rawAx,rawAy]=activeQ.anchor||[0,0];
+    const cosA=Math.cos(activeQ.a||0)*(activeQ.s||1),sinA=Math.sin(activeQ.a||0)*(activeQ.s||1);
+    const anchorScreen=[activeQ.p[0]+rawAx*cosA-rawAy*sinA,activeQ.p[1]+rawAx*sinA+rawAy*cosA];
+    const grabAnchor=mode!=='corner'&&(e.ctrlKey||(Math.hypot(rawAx,rawAy)>.5&&dist(anchorScreen)<9*unit));
+    if(results&&grabAnchor){
       if(!editing)previous=results;
       editing=true;shape={...results[frame]};drag='anchor';controls();
       cv.setPointerCapture(e.pointerId);cv.onpointermove(e);return;
@@ -455,13 +578,12 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       results=results.slice();results[frame]=shape;
       controls();
     }
-    const p=point(e),dist=q=>Math.hypot(q[0]-p[0],q[1]-p[1]);
-    const z=shape.region||region(),r=shape.r*shape.s,unit=cv.width/(cv.clientWidth*magnify);
+    const z=shape.region||region(),r=shape.r*shape.s;
     const [x,y]=local(p),u=r*z.x,v=r*z.y;
     const near=(a,b)=>Math.hypot(a-x,b-y)<8*unit;
     drag='move';
     if(mode==='corner')drag=shape.c.map(dist).indexOf(Math.min(...shape.c.map(dist)));
-    else if(e.ctrlKey)drag='anchor';
+    else if(grabAnchor)drag='anchor';
     else if(near(0,-v-18*unit)&&!(z.kind==='poly'&&z.pts.some(([a,b])=>near(a*u,b*v))))drag='rotate';
     else if(z.kind==='poly'){
       const k=z.pts.findIndex(([a,b])=>near(a*u,b*v));
@@ -564,30 +686,25 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     const job=path.join(dir,'job-'+(++jobNumber)+'.json');
     const stopFile=job+'.stop';
     activeStopFile=stopFile;
-    const payload={seed,start,end,pivot,mode,channels,quality:$('quality2').value,
-      recover:true,w:cv.width,h:cv.height,
+    const payload={seed,start,end,pivot,mode,
+      channels:{...channels,positionX:channels.position,positionY:channels.position},
+      quality:$('quality2').value,stop:$('stopLost2').checked,
+      recover:true,previewStream:true,w:cv.width,h:cv.height,
       width:meta.width,height:meta.height,ffmpeg:meta.ffmpeg,input:src.mediaPath,
       fps:src.fps,inSec:Number(src.srcInSec)||0,stopFile};
-    // Decode only the newest queued preview so the panel never builds a frame backlog.
-    let active=true,reading=false,queued=null,pending='',lastPreviewAt=0;
-    async function preview(packet){
-      const now=Date.now();
-      if(now-lastPreviewAt<125)return;
-      lastPreviewAt=now;
-      queued=packet;
-      if(reading)return;
-      reading=true;
-      try{
-        while(active&&queued&&!stopped){
-          const next=queued;queued=null;
-          try{
-            if(!$('screen2').classList.contains('active'))continue;
-            const img=await image(next.i,dir,true,next.i<pivot);
-            if(!img)continue;
-            if(active&&!stopped){liveFrame={...next,img};scheduleDraw();}
-          }catch(_){/* A missing preview JPEG must not interrupt the source solve. */}
-        }
-      }finally{reading=false;}
+    // Render live preview directly from in-memory decoded color YUV frames (zero JPEG/disk delay).
+    stopPreview();
+    let active=true,pending='';
+    liveTrail=list.slice();
+    function preview(packet){
+      if(!active||stopped||!$('screen2').classList.contains('active'))return;
+      if(Array.isArray(packet.trail)){
+        for(const [ti,tq] of packet.trail)liveTrail[ti]=tq;
+      }else{
+        liveTrail[packet.i]=packet.q;
+      }
+      const img=packet&&(packet.yuv||packet.luma)?renderLiveFrame(packet):liveFrame&&liveFrame.img||picture;
+      if(img){liveFrame={...packet,img};scheduleDraw();}
     }
     const meter=$('progress2'),strip=document.createElement('div');
     strip.className='liveStrip2';
@@ -616,7 +733,9 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
     status.textContent='Starting...';
     meter.removeAttribute('value');
     try{
-      strip.scrollIntoView({block:'nearest'});
+      const scroller=$('screen2').querySelector('.tracker-scroll2');
+      if(scroller)scroller.scrollTo({top:0,behavior:'smooth'});
+      else $('stage2').scrollIntoView({block:'start',behavior:'smooth'});
       await paint();check();
       await fs.promises.writeFile(job,JSON.stringify(payload));
       check();
@@ -665,7 +784,7 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
       if(activeStopFile===stopFile)activeStopFile=null;
       analyzing=false;
       $('mode2').textContent='Tracker 2D';
-      active=false;queued=null;liveFrame=null;child=null;
+      active=false;liveFrame=null;liveTrail=null;child=null;
       $('track2').after(meter);strip.remove();draw();
     }
   }
@@ -847,6 +966,19 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   }
   $('motion2').onclick=()=>setOutput(false);
   $('effect2').onclick=()=>setOutput(true);
+  for(const button of document.querySelectorAll('#posAxis2 button')){
+    button.onclick=()=>{
+      const nextAxis=button.dataset.axis;
+      if((busy&&!loading)||posAxis===nextAxis)return;
+      posAxis=nextAxis;
+      prefs.set('posAxis2',posAxis);
+      controls();
+    };
+  }
+  if(typeof ResizeObserver!=='undefined'&&$('stage2')){
+    new ResizeObserver(()=>{if(picture&&$('screen2').classList.contains('active'))scheduleDraw();}).observe($('stage2'));
+  }
+  window.addEventListener('resize',()=>{if(picture&&$('screen2').classList.contains('active'))scheduleDraw();});
   types.forEach(b=>b.onclick=()=>{
     const key=b.dataset.type;
     if(key==='position'&&channels.position)return;
@@ -872,7 +1004,7 @@ window.initTracker2D=function({nodeReq,fs,path,os,cp,evalHost,extRoot,resolveNod
   if(prefs.get('quality2')==='smooth'){
     prefs.set('quality2','balanced');prefs.set('smooth2',true);
   }
-  prefs.bindFields(['direction2','smooth2','region2','quality2','blur2','shutter2','zoom2','stride2',...Object.values(outputFields)]);
+  prefs.bindFields(['direction2','stopLost2','smooth2','region2','quality2','blur2','shutter2','zoom2','stride2',...Object.values(outputFields)]);
   $('zoomValue2').textContent=$('zoom2').value+'%';
   controls();return {busy:()=>busy&&!loading&&!analyzing,hasWork:()=>!!(src||busy||undo||results||drag)};
 };

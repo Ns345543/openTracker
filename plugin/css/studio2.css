@@ -35,8 +35,8 @@
 #screen2 .optionsRow label {display:flex;gap:5px;align-items:center;min-height:26px;cursor:pointer;font-size:12px;}
 #screen2 .optionsRow input {margin:0;cursor:pointer}
 #app #screen2 :is(#track2,#paste2) {font-weight:650;border-radius:7px;min-height:37px}
-#app #screen2 #track2.is-stopping {background:rgba(251,113,133,.14);border-color:var(--bad);color:#fecdd3}
-#app #screen2 #track2.is-stopping:hover:not(:disabled) {background:rgba(251,113,133,.24);border-color:var(--bad);color:#fff}
+#app #screen2 #track2.is-stopping {background:var(--pressed);border-color:#5a5a64;color:var(--text-primary)}
+#app #screen2 #track2.is-stopping:hover:not(:disabled) {background:#2e2e35;border-color:#7d7d88;color:#fff}
 
 #app #screen2 :is(#track2,#paste2):disabled {opacity:1;}
 

@@ -662,4 +662,565 @@ test('Tracker 2D: independent components and perspective stabilization',()=>{
   approx(inverse.c[0],-10,1e-6,'reverse x');approx(inverse.c[1],-5,1e-6,'reverse y');
 });
 
+test('Tracker 2D: position axis X/Y/Both and anchor point consistency', () => {
+  const w = 200, h = 140;
+  let seed = 42;
+  const a = Uint8Array.from({ length: w * h }, () => { seed = (1664525 * seed + 1013904223) >>> 0; return seed >>> 24; });
+  const b = new Uint8Array(a.length);
+  for (let y = 0; y < h - 5; y++) for (let x = 0; x < w - 8; x++) b[(y + 5) * w + x + 8] = a[y * w + x];
+
+  const seedState = { p: [100, 70], anchor: [18, -12], a: 0, s: 1, r: 22, c: [] };
+  const xOnly = motion2.advance(a, b, w, h, seedState, 'point', 'balanced', { position: true, positionX: true, positionY: false });
+  assert(!xOnly.lost && !xOnly.weak);
+  approx(xOnly.p[0], 108, 0.4, 'X-only advance X');
+  approx(xOnly.p[1], 70, 1e-6, 'X-only holds Y');
+  approx(xOnly.searchCenter[1], 75, 0.4, 'X-only keeps internal Y tracking');
+
+  const yOnly = motion2.advance(a, b, w, h, seedState, 'point', 'balanced', { position: true, positionX: false, positionY: true });
+  approx(yOnly.p[0], 100, 1e-6, 'Y-only holds X');
+  approx(yOnly.p[1], 75, 0.4, 'Y-only advance Y');
+
+  // Anchor offset in Position + Rotation/Scale and Position-only keys
+  const clip = {
+    nw: 200, nh: 200, seq: { fps: 24, w: 200, h: 200 },
+    motion: { pos: [100, 100], anchor: [40, 60], scale: 100, rot: 0 },
+    startSec: 0, endSec: 1, inSec: 0,
+  };
+  const samples = [
+    { p: [100, 100], anchor: [20, 0], a: 0, s: 1, c: [] },
+    { p: [110, 100], anchor: [20, 0], a: Math.PI / 2, s: 1, c: [] },
+  ];
+  const anchoredPos = motion2.keys(samples, 0, clip, clip, 200, 200, 'similarity', false, 1, 1, { position: true, positionX: true, positionY: true, rotation: false, scale: false });
+  // Ref attached point: (100+20, 100) = (120, 100); at frame 1 rotated 90deg -> (110, 120) -> delta (-10, +20)
+  approx(anchoredPos[1].pos[0], 90, 1e-5, 'anchored pos X');
+  approx(anchoredPos[1].pos[1], 120, 1e-5, 'anchored pos Y');
+  const keysX = motion2.keys(samples, 0, clip, clip, 200, 200, 'similarity', false, 1, 1, { position: true, positionX: true, positionY: false, rotation: false, scale: false });
+  approx(keysX[1].pos[0], 90, 1e-5, 'keys X-only moves X');
+  approx(keysX[1].pos[1], 100, 1e-5, 'keys X-only holds Y');
+
+  // Smooth keeps ref pinned cleanly and reduces jitter
+  const jitter = [0, 1, 2, 3, 4].map(i => ({ p: [50 + i * 4, 50 + (i % 2 ? 3 : -3)], a: 0, s: 1, c: [[0,0],[1,0],[1,1],[0,1]] }));
+  const smoothed = motion2.smooth(jitter, 0);
+  assert.deepStrictEqual(smoothed[0].p, jitter[0].p);
+  assert(Math.abs(smoothed[2].p[1] - 50) < Math.abs(jitter[2].p[1] - 50), 'Gaussian smooth damps jitter');
+
+  // Host OT_applyBlur2D sets Anchor Point even when only Scale/Rotation are enabled
+  const hostCode = fs.readFileSync(path.join(__dirname, '../plugin/host/host.jsx'), 'utf8');
+  function makeParam(name, init) {
+    let tv = false, val = init;
+    const keys = new Map();
+    return {
+      displayName: name,
+      getValue: () => val,
+      setValue: (v) => { val = v; },
+      isTimeVarying: () => tv,
+      setTimeVarying: (on) => { tv = !!on; },
+      getKeys: () => Array.from(keys.keys()).sort((m, n) => m - n).map(t => ({ seconds: t })),
+      addKey: (t) => { const s = typeof t === 'number' ? t : t.seconds; if (!keys.has(s)) keys.set(s, val); },
+      setValueAtKey: (t, v) => { keys.set(typeof t === 'number' ? t : t.seconds, v); },
+      getValueAtKey: (t) => keys.get(typeof t === 'number' ? t : t.seconds),
+    };
+  }
+  const transform = {
+    displayName: 'Transform',
+    properties: {
+      numItems: 5,
+      0: makeParam('Position', [960, 540]),
+      1: makeParam('Anchor Point', [960, 540]),
+      2: makeParam('Scale', 100),
+      3: makeParam('Rotation', 0),
+      4: makeParam('Shutter Angle', 0),
+    },
+  };
+  const clipHost = {
+    name: 'Test', nodeId: 'n1', start: { seconds: 0 }, end: { seconds: 1 }, inPoint: { seconds: 0 },
+    getProjectMetadata: () => 'VideoInfo> 1920 x 1080',
+    components: { numItems: 2, 0: { displayName: 'Motion', properties: { numItems: 4, 0: makeParam('Position', [960, 540]), 1: makeParam('Anchor Point', [300, 200]), 2: makeParam('Scale', 100), 3: makeParam('Rotation', 0) } }, 1: transform },
+  };
+  const files = {};
+  const sb = vm.createContext({
+    app: { project: { activeSequence: { videoTracks: { numTracks: 1, 0: { clips: { numItems: 1, 0: clipHost } } }, frameSizeHorizontal: 1920, frameSizeVertical: 1080, getSettings: () => ({ videoFrameRate: { seconds: 1 / 24 }, videoFrameWidth: 1920, videoFrameHeight: 1080 }) } }, enableQE: () => {} },
+    qe: { project: {} },
+    File: function (p) { return { fsName: p, exists: Boolean(files[p]), parent: { exists: true, create: () => true }, open: () => true, encoding: 'UTF-8', length: (files[p] || '').length, read: () => files[p] || '', write: (s) => { files[p] = String(s); return true; }, close: () => true }; },
+    Folder: { temp: { fsName: os.tmpdir() } },
+    Time: function () { this.seconds = 0; },
+    $: { os: 'Windows' },
+  });
+  vm.runInContext(hostCode, sb);
+  files['snap.json'] = JSON.stringify({ track: 0, clip: 0, identity2D: sb.OT_identity2D(sb.app.project.activeSequence, clipHost), props: [], motion: {} });
+  files['pay.json'] = JSON.stringify({
+    track: 0, clip: 0, identity2D: sb.OT_identity2D(sb.app.project.activeSequence, clipHost), snap: 'snap.json',
+    channels: { position: false, scale: true, rotation: false }, blur: false, shutter: 180,
+    base: { scale: 100, rot: 0, pos: [960, 540], anchor: [300, 200] }, seq: { w: 1920, h: 1080 },
+    keys: [{ t: 0, pos: [960, 540], scale: 120, rot: 0 }],
+  });
+  const res = JSON.parse(sb.OT_applyBlur2D('pay.json'));
+  assert(res.ok, res.error);
+  assert.deepStrictEqual(Array.from(transform.properties[1].getValue()), [300, 200], 'Transform uses custom anchor even without Position keyframes');
+  assert.deepStrictEqual(Array.from(transform.properties[0].getValue()), [300, 200], 'Static Position matches custom anchor so clip stays aligned');
+  assert(!transform.properties[0].isTimeVarying(), 'Position stays static when unchecked');
+  assert(transform.properties[2].isTimeVarying(), 'Scale keyframed');
+
+  // Anchor Point keyframe generation (Stabilize & Paste) + host Motion/Transform Anchor Point write + FX import
+  const stabAnchorKeys = motion2.keys(samples, 0, clip, clip, 200, 200, 'point', true, 1, 1, { position: false, anchor: true, rotation: false, scale: false });
+  approx(stabAnchorKeys[1].anchor[0], 30, 1e-5, 'stabilize Anchor-only delta X');
+  approx(stabAnchorKeys[1].anchor[1], 80, 1e-5, 'stabilize Anchor-only delta Y');
+  const layerInfo = JSON.parse(sb.OT_getLayerInfo(0, 0));
+  assert(layerInfo.ok && layerInfo.fx, 'OT_getLayerInfo reads existing Transform effect');
+  assert.deepStrictEqual(layerInfo.fx.anchor, [300, 200], 'OT_getLayerInfo imports Transform Anchor Point');
+
+  assert(JSON.parse(sb.OT_restore('snap.json')).ok);
+  files['snap2.json'] = JSON.stringify({ track: 0, clip: 0, identity2D: sb.OT_identity2D(sb.app.project.activeSequence, clipHost), props: [], motion: {} });
+  files['pay2.json'] = JSON.stringify({
+    track: 0, clip: 0, identity2D: sb.OT_identity2D(sb.app.project.activeSequence, clipHost), snap: 'snap2.json',
+    channels: { position: true, anchor: true, scale: false, rotation: false }, blur: false, shutter: 180,
+    base: { scale: 100, rot: 0, pos: [960, 540], anchor: [300, 200] }, seq: { w: 1920, h: 1080 },
+    keys: [{ t: 0, pos: [960, 540], anchor: [420, 310], scale: 100, rot: 0 }],
+  });
+  const resAnchor = JSON.parse(sb.OT_applyBlur2D('pay2.json'));
+  assert(resAnchor.ok, resAnchor.error);
+  assert(transform.properties[1].isTimeVarying(), 'Transform Anchor Point keyframed when enabled');
+  assert.deepStrictEqual(Array.from(transform.properties[1].getValueAtKey(0)), [420, 310], 'Transform Anchor Point key value matches');
+  assert(JSON.parse(sb.OT_restore('snap2.json')).ok);
+
+  files['payMotionAnc.json'] = JSON.stringify({
+    track: 0, clip: 0, identity2D: sb.OT_identity2D(sb.app.project.activeSequence, clipHost),
+    channels: { position: false, anchor: true, scale: false, rotation: false },
+    seq: { w: 1920, h: 1080 }, nw: 1920, nh: 1080,
+    keys: [{ t: 0, pos: [960, 540], anchor: [450, 320], scale: 100, rot: 0 }],
+  });
+  const resMoAnc = JSON.parse(sb.OT_applyChannels2D('payMotionAnc.json'));
+  assert(resMoAnc.ok, resMoAnc.error);
+  assert(clipHost.components[0].properties[1].isTimeVarying(), 'Motion Anchor Point keyframed');
+  assert.deepStrictEqual(Array.from(clipHost.components[0].properties[1].getValueAtKey(0)), [450, 320], 'Motion Anchor Point key value matches');
+});
+
+test('Tracker 2D E2E: blurry motion + abrupt stop without overshoot + 9:16 + stop-on-loss', () => {
+  const ffmpeg = video.resolveBinary('ffmpeg');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentracker-2d-e2e-'));
+  try {
+    // 1. Gaussian blurred horizontal+vertical move that suddenly stops cleanly at frame 6
+    const w = 180, h = 120, nFrames = 10;
+    const rawBlurry = path.join(tmpDir, 'blurry.raw');
+    const mp4Blurry = path.join(tmpDir, 'blurry.mp4');
+    const truePos = i => {
+      const s = Math.min(i, 5);
+      return [54 + s * 6, 42 + s * 2];
+    };
+    const buf = Buffer.alloc(w * h * nFrames);
+    // Deterministic rich texture tile + separable 5x5 Gaussian blur (sigma ~2.2 feel)
+    function makeTex(sz) {
+      const t = new Float64Array(sz * sz);
+      let s = 1337;
+      for (let i = 0; i < t.length; i++) {
+        s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+        t[i] = 35 + (s >>> 24) * 0.7;
+      }
+      return t;
+    }
+    const baseTex = makeTex(48);
+    for (let f = 0; f < nFrames; f++) {
+      const frame = new Float64Array(w * h).fill(28);
+      const [cx, cy] = truePos(f);
+      for (let dy = -20; dy <= 20; dy++) {
+        for (let dx = -20; dx <= 20; dx++) {
+          const tx = Math.max(0, Math.min(47, dx + 24));
+          const ty = Math.max(0, Math.min(47, dy + 24));
+          frame[(cy + dy) * w + (cx + dx)] = baseTex[ty * 48 + tx];
+        }
+      }
+      // Two passes of 5-tap blur to simulate strong optical defocus/motion blur
+      let cur = frame;
+      for (let pass = 0; pass < 3; pass++) {
+        const tmp = new Float64Array(w * h), nxt = new Float64Array(w * h);
+        for (let y = 0; y < h; y++) for (let x = 2; x < w - 2; x++) {
+          tmp[y * w + x] = (cur[y * w + x - 2] + 4 * cur[y * w + x - 1] + 6 * cur[y * w + x] + 4 * cur[y * w + x + 1] + cur[y * w + x + 2]) / 16;
+        }
+        for (let y = 2; y < h - 2; y++) for (let x = 0; x < w; x++) {
+          nxt[y * w + x] = (tmp[(y - 2) * w + x] + 4 * tmp[(y - 1) * w + x] + 6 * tmp[y * w + x] + 4 * tmp[(y + 1) * w + x] + tmp[(y + 2) * w + x]) / 16;
+        }
+        cur = nxt;
+      }
+      const off = f * w * h;
+      for (let i = 0; i < w * h; i++) buf[off + i] = Math.max(0, Math.min(255, Math.round(cur[i])));
+    }
+    fs.writeFileSync(rawBlurry, buf);
+    const enc1 = spawnSync(ffmpeg, ['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${w}x${h}`, '-r', '24', '-i', rawBlurry, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '14', mp4Blurry], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(enc1.status, 0, enc1.stderr);
+
+    const job1 = path.join(tmpDir, 'job1.json');
+    fs.writeFileSync(job1, JSON.stringify({
+      seed: { region: { kind: 'rect', x: 1, y: 1, angle: 0, pts: [] }, p: truePos(0), r: 18, reach: 20, a: 0, s: 1, c: [] },
+      start: 0, end: nFrames - 1, pivot: 0, mode: 'point',
+      channels: { position: true, rotation: false, scale: false, perspective: false },
+      quality: 'balanced', stop: false, recover: true, w, h, width: w, height: h, ffmpeg, input: mp4Blurry, fps: 24, inSec: 0,
+    }));
+    const run1 = spawnSync(process.execPath, [path.join(__dirname, '../plugin/engine/track2d.js'), job1], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(run1.status, 0, run1.stderr);
+    const out1 = JSON.parse(fs.readFileSync(job1 + '.out', 'utf8'));
+    for (let f = 1; f < nFrames; f++) {
+      const q = out1[f];
+      assert(q && !q.lost, `blurry clip frame ${f} should track without loss`);
+      const [tx, ty] = truePos(f);
+      const err = Math.hypot(q.p[0] - tx, q.p[1] - ty);
+      assert(err < 1.5, `blurry clip frame ${f} err=${err.toFixed(2)} (no stop overshoot!)`);
+    }
+
+    // 2. Portrait 9:16 clip with Stop on loss enabled
+    const pw = 108, ph = 192, pn = 8;
+    const rawPortrait = path.join(tmpDir, 'portrait.raw');
+    const mp4Portrait = path.join(tmpDir, 'portrait.mp4');
+    const pBuf = Buffer.alloc(pw * ph * pn);
+    for (let f = 0; f < pn; f++) {
+      const off = f * pw * ph;
+      pBuf.fill(20, off, off + pw * ph);
+      if (f < 4) {
+        const cx = 54, cy = 48 + f * 5;
+        let s = 91;
+        for (let dy = -12; dy <= 12; dy++) for (let dx = -12; dx <= 12; dx++) {
+          s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+          pBuf[off + (cy + dy) * pw + (cx + dx)] = s >>> 24;
+        }
+      }
+    }
+    fs.writeFileSync(rawPortrait, pBuf);
+    const enc2 = spawnSync(ffmpeg, ['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${pw}x${ph}`, '-r', '24', '-i', rawPortrait, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '12', mp4Portrait], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(enc2.status, 0, enc2.stderr);
+
+    const job2 = path.join(tmpDir, 'job2.json');
+    fs.writeFileSync(job2, JSON.stringify({
+      seed: { region: { kind: 'rect', x: 1, y: 1, angle: 0, pts: [] }, p: [54, 48], r: 12, reach: 16, a: 0, s: 1, c: [] },
+      start: 0, end: pn - 1, pivot: 0, mode: 'point',
+      channels: { position: true, rotation: false, scale: false, perspective: false },
+      quality: 'balanced', stop: true, recover: true, w: pw, h: ph, width: pw, height: ph, ffmpeg, input: mp4Portrait, fps: 24, inSec: 0,
+    }));
+    const run2 = spawnSync(process.execPath, [path.join(__dirname, '../plugin/engine/track2d.js'), job2], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(run2.status, 0, run2.stderr);
+    const out2 = JSON.parse(fs.readFileSync(job2 + '.out', 'utf8'));
+    assert(out2[4] && out2[4].halted === true, 'stop-on-loss marks first lost frame halted');
+    assert(!out2[5] && !out2[6], 'stop-on-loss stops analyzing subsequent frames');
+
+    // 3. Similarity (Position + Scale + Rotation) with >40% zoom + rotation
+    const zw = 200, zh = 160, zn = 8;
+    const rawZoom = path.join(tmpDir, 'zoom.raw');
+    const mp4Zoom = path.join(tmpDir, 'zoom.mp4');
+    const zBuf = Buffer.alloc(zw * zh * zn);
+    const zTex = makeTex(64);
+    for (let f = 0; f < zn; f++) {
+      const sc = 1 + f * 0.065; // up to 1.455x zoom (> 1.35x!)
+      const ang = f * 0.04;
+      const cx = 92 + f * 2, cy = 74 + f;
+      const co = Math.cos(ang), si = Math.sin(ang);
+      const off = f * zw * zh;
+      zBuf.fill(24, off, off + zw * zh);
+      for (let y = 0; y < zh; y++) for (let x = 0; x < zw; x++) {
+        const dx = (x - cx) / sc, dy = (y - cy) / sc;
+        const lx = dx * co + dy * si + 32, ly = -dx * si + dy * co + 32;
+        if (lx >= 1 && lx < 62 && ly >= 1 && ly < 62) {
+          zBuf[off + y * zw + x] = Math.round(zTex[Math.floor(ly) * 64 + Math.floor(lx)]);
+        }
+      }
+    }
+    fs.writeFileSync(rawZoom, zBuf);
+    const enc3 = spawnSync(ffmpeg, ['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${zw}x${zh}`, '-r', '24', '-i', rawZoom, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '12', mp4Zoom], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(enc3.status, 0, enc3.stderr);
+
+    const job3 = path.join(tmpDir, 'job3.json');
+    fs.writeFileSync(job3, JSON.stringify({
+      seed: { region: { kind: 'rect', x: 1, y: 1, angle: 0, pts: [] }, p: [92, 74], r: 22, reach: 20, a: 0, s: 1, c: [] },
+      start: 0, end: zn - 1, pivot: 0, mode: 'similarity',
+      channels: { position: true, rotation: true, scale: true, perspective: false },
+      quality: 'balanced', stop: false, recover: true, w: zw, h: zh, width: zw, height: zh, ffmpeg, input: mp4Zoom, fps: 24, inSec: 0,
+    }));
+    const run3 = spawnSync(process.execPath, [path.join(__dirname, '../plugin/engine/track2d.js'), job3], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(run3.status, 0, run3.stderr);
+    const out3 = JSON.parse(fs.readFileSync(job3 + '.out', 'utf8'));
+    const lastZ = out3[zn - 1];
+    assert(lastZ && !lastZ.lost, 'wide zoom+rot tracked without loss');
+    approx(lastZ.s, 1 + (zn - 1) * 0.065, 0.08, 'wide zoom >1.45x scale tracked');
+    approx(lastZ.a, (zn - 1) * 0.04, 0.06, 'rotation tracked');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Tracker 2D UI: restored controls, 9:16 responsive CSS, monochrome Stop, scroll-to-top, axis & anchor property UI', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../plugin/index.html'), 'utf8');
+  const css2 = fs.readFileSync(path.join(__dirname, '../plugin/css/tracker2d.css'), 'utf8');
+  const studio2 = fs.readFileSync(path.join(__dirname, '../plugin/css/studio2.css'), 'utf8');
+  const js2 = fs.readFileSync(path.join(__dirname, '../plugin/js/tracker2d.js'), 'utf8');
+
+  for (const id of ['stopLost2', 'writeAnchor2', 'posAxis2']) {
+    assert(html.includes(`id="${id}"`), `missing HTML control ${id}`);
+    assert(js2.includes(id), `missing JS wiring for ${id}`);
+  }
+  for (const removed of ['anchorTool2', 'anchorReset2', 'lightPlayback2']) {
+    assert(!html.includes(`id="${removed}"`), `removed HTML control ${removed}`);
+    assert(!js2.includes(removed), `removed JS wiring for ${removed}`);
+  }
+  assert(css2.includes('align-items:center') && css2.includes('object-fit:contain') && css2.includes('.is-portrait'), '9:16 responsive canvas CSS');
+  assert(!studio2.includes('251,113,133') && !studio2.includes('var(--bad)'), 'Stop button uses monochrome theme without red');
+  assert(js2.includes("scroller.scrollTo({top:0") && !js2.includes('strip.scrollIntoView'), 'Track auto-scrolls stage to top');
+  assert(html.indexOf('id="posAxisRow2"') > html.indexOf('id="output2"'), 'posAxisRow2 sits inside Apply section (#output2), not under Motion properties');
+  assert(js2.includes('positionX:channels.position,positionY:channels.position'), 'Track analysis always tracks both X and Y');
+  assert(js2.includes('drawTrail') && js2.includes('liveTrail') && js2.includes('renderLiveFrame') && js2.includes('previewStream:true') && js2.includes('stopPreview()'), 'Color YUV stream preview and theme-matched trajectory trail UI');
+  assert(!js2.includes('255,191,60'), 'Trajectory trail and keyframe dots match plugin monochrome/cyan theme instead of yellow');
+});
+
+test('Tracker 2D E2E (Float32 Tether engine): smooth low-contrast zoom-in lock + perspective corner pin', () => {
+  const ffmpeg = video.resolveBinary('ffmpeg');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opentracker-2d-f32-'));
+  try {
+    // 1. Low-contrast shaded nose/facial feature push-in (1.0x -> 1.6x over 45 frames) in point mode
+    // with a higher-contrast nearby distraction edge to verify no drift onto cheek/hair.
+    const w = 220, h = 160, nFrames = 45;
+    const rawNose = path.join(tmpDir, 'nose_pushin.raw');
+    const mp4Nose = path.join(tmpDir, 'nose_pushin.mp4');
+    const nBuf = Buffer.alloc(w * h * nFrames);
+    const camAt = f => ({
+      cx: 105 + Math.sin(f * 0.08) * 10 + f * 0.35,
+      cy: 78 + Math.cos(f * 0.06) * 6 - f * 0.2,
+      sc: 1.0 + (f / (nFrames - 1)) * 0.6, // 1.0x -> 1.6x camera push-in
+    });
+    for (let f = 0; f < nFrames; f++) {
+      const { cx, cy, sc } = camAt(f);
+      const off = f * w * h;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const lx = (x - cx) / sc;
+          const ly = (y - cy) / sc;
+          // Smooth skin base
+          let v = 148 + 0.15 * lx - 0.12 * ly;
+          // Subtle low-contrast nose tip/nostril shading (~16-20 levels)
+          v += 16 * Math.exp(-(lx * lx + ly * ly) / 42);
+          v -= 11 * Math.exp(-((lx + 4.5) * (lx + 4.5) + (ly - 4) * (ly - 4)) / 9);
+          v -= 11 * Math.exp(-((lx - 4.5) * (lx - 4.5) + (ly - 4) * (ly - 4)) / 9);
+          v += 7 * Math.exp(-(lx * lx + (ly + 8) * (ly + 8)) / 18);
+          // High-contrast nearby distraction edge (hair/collar ~22px away in object space)
+          if (lx > 19) v -= 65 / (1 + Math.exp(-(lx - 22) * 1.4));
+          nBuf[off + y * w + x] = Math.max(0, Math.min(255, Math.round(v)));
+        }
+      }
+    }
+    fs.writeFileSync(rawNose, nBuf);
+    const encN = spawnSync(ffmpeg, ['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${w}x${h}`, '-r', '24', '-i', rawNose, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '12', mp4Nose], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(encN.status, 0, encN.stderr);
+
+    const jobN = path.join(tmpDir, 'job_nose.json');
+    const c0 = camAt(0);
+    fs.writeFileSync(jobN, JSON.stringify({
+      seed: { region: { kind: 'rect', x: 1, y: 1, angle: 0, pts: [] }, p: [c0.cx, c0.cy], r: 12, reach: 16, a: 0, s: 1, c: [] },
+      start: 0, end: nFrames - 1, pivot: 0, mode: 'point',
+      channels: { position: true, rotation: false, scale: false, perspective: false },
+      quality: 'balanced', stop: true, recover: true, w, h, width: w, height: h, ffmpeg, input: mp4Nose, fps: 24, inSec: 0,
+    }));
+    const runN = spawnSync(process.execPath, [path.join(__dirname, '../plugin/engine/track2d.js'), jobN], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(runN.status, 0, runN.stderr);
+    const outN = JSON.parse(fs.readFileSync(jobN + '.out', 'utf8'));
+    let maxNoseErr = 0;
+    for (let f = 1; f < nFrames; f++) {
+      const q = outN[f];
+      assert(q && !q.lost, `nose push-in frame ${f} should not lose lock`);
+      const t = camAt(f);
+      const err = Math.hypot(q.p[0] - t.cx, q.p[1] - t.cy);
+      if (err > maxNoseErr) maxNoseErr = err;
+      assert(err < 1.0, `nose push-in frame ${f} drifted by ${err.toFixed(3)} px (expected < 1.0 px)`);
+    }
+
+    // 2. Perspective (corner) mode E2E with scale + rotation + trapezoidal keystone shear
+    const pw = 220, ph = 180, pn = 12;
+    const rawPersp = path.join(tmpDir, 'persp.raw');
+    const mp4Persp = path.join(tmpDir, 'persp.mp4');
+    const pTex = new Float64Array(96 * 96);
+    {
+      let s = 4242;
+      for (let i = 0; i < pTex.length; i++) {
+        s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+        pTex[i] = 40 + (s >>> 24) * 0.72;
+      }
+    }
+    const baseQuad = [[-28, -24], [28, -24], [28, 24], [-28, 24]];
+    const trueCornersAt = f => {
+      const t = f / (pn - 1);
+      const sc = 1 + t * 0.24;
+      const ang = t * 0.14;
+      const tx = 100 + t * 22, ty = 82 + t * 12;
+      const co = Math.cos(ang), si = Math.sin(ang);
+      // Forward projective keystone warp on canonical [-28..28] x [-24..24]
+      return baseQuad.map(([ux, uy]) => {
+        const px = ux * sc, py = uy * sc;
+        const wDen = 1 + t * 0.0022 * ux - t * 0.0018 * uy;
+        const rx = (px * co - py * si) / wDen + tx;
+        const ry = (px * si + py * co) / wDen + ty;
+        return [rx, ry];
+      });
+    };
+    const pBuf = Buffer.alloc(pw * ph * pn);
+    for (let f = 0; f < pn; f++) {
+      const dst = trueCornersAt(f);
+      // Fit exact 3x3 DLT inverse mapping (dst -> canonical texture coords) for rasterizing
+      const A = [], B = [];
+      for (let i = 0; i < 4; i++) {
+        const [x, y] = dst[i];
+        const [u, v] = [baseQuad[i][0] + 48, baseQuad[i][1] + 48];
+        A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]); B.push(u);
+        A.push([0, 0, 0, x, y, 1, -v * x, -v * y]); B.push(v);
+      }
+      // Gaussian elimination 8x8
+      const aug = A.map((r, i) => r.concat([B[i]]));
+      for (let c = 0; c < 8; c++) {
+        let piv = c;
+        for (let r = c + 1; r < 8; r++) if (Math.abs(aug[r][c]) > Math.abs(aug[piv][c])) piv = r;
+        [aug[c], aug[piv]] = [aug[piv], aug[c]];
+        const div = aug[c][c];
+        for (let k = c; k < 9; k++) aug[c][k] /= div;
+        for (let r = 0; r < 8; r++) if (r !== c) {
+          const factor = aug[r][c];
+          for (let k = c; k < 9; k++) aug[r][k] -= factor * aug[c][k];
+        }
+      }
+      const hMat = aug.map(r => r[8]).concat([1]);
+      const off = f * pw * ph;
+      pBuf.fill(26, off, off + pw * ph);
+      for (let y = 0; y < ph; y++) {
+        for (let x = 0; x < pw; x++) {
+          const wd = hMat[6] * x + hMat[7] * y + 1;
+          const u = (hMat[0] * x + hMat[1] * y + hMat[2]) / wd;
+          const v = (hMat[3] * x + hMat[4] * y + hMat[5]) / wd;
+          if (u >= 18 && u < 78 && v >= 22 && v < 74) {
+            const x0 = Math.floor(u), y0 = Math.floor(v), fx = u - x0, fy = v - y0;
+            const i00 = y0 * 96 + x0;
+            const val = (pTex[i00] * (1 - fx) + pTex[i00 + 1] * fx) * (1 - fy) + (pTex[i00 + 96] * (1 - fx) + pTex[i00 + 97] * fx) * fy;
+            pBuf[off + y * pw + x] = Math.round(val);
+          }
+        }
+      }
+    }
+    fs.writeFileSync(rawPersp, pBuf);
+    const encP = spawnSync(ffmpeg, ['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${pw}x${ph}`, '-r', '24', '-i', rawPersp, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '12', mp4Persp], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(encP.status, 0, encP.stderr);
+
+    const c0p = trueCornersAt(0);
+    const jobP = path.join(tmpDir, 'job_persp.json');
+    fs.writeFileSync(jobP, JSON.stringify({
+      seed: { region: { kind: 'rect', x: 1, y: 1, angle: 0, pts: [] }, p: [100, 82], r: 24, reach: 20, a: 0, s: 1, c: c0p },
+      start: 0, end: pn - 1, pivot: 0, mode: 'corner',
+      channels: { position: true, rotation: true, scale: true, perspective: true },
+      quality: 'balanced', stop: false, recover: true, w: pw, h: ph, width: pw, height: ph, ffmpeg, input: mp4Persp, fps: 24, inSec: 0,
+    }));
+    const runP = spawnSync(process.execPath, [path.join(__dirname, '../plugin/engine/track2d.js'), jobP], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(runP.status, 0, runP.stderr);
+    const outP = JSON.parse(fs.readFileSync(jobP + '.out', 'utf8'));
+    const lastP = outP[pn - 1];
+    assert(lastP && !lastP.lost && Array.isArray(lastP.c) && lastP.c.length === 4, 'perspective corner pin tracked without loss');
+    const expLast = trueCornersAt(pn - 1);
+    for (let i = 0; i < 4; i++) {
+      const errC = Math.hypot(lastP.c[i][0] - expLast[i][0], lastP.c[i][1] - expLast[i][1]);
+      assert(errC < 1.5, `perspective corner ${i} err=${errC.toFixed(3)} px (expected < 1.5 px)`);
+    }
+
+    // 2b. Verify live in-memory previewStream (color yuvj420p packPreview + trail packets) via track2d.run
+    const streamCheck = `
+      const fs = require('fs');
+      const track2d = require(${JSON.stringify(path.join(__dirname, '../plugin/engine/track2d.js'))});
+      const job = JSON.parse(fs.readFileSync(${JSON.stringify(jobP)}, 'utf8'));
+      job.previewStream = true;
+      const pkts = [];
+      track2d.run(job, p => pkts.push(p)).then(out => {
+        process.stdout.write(JSON.stringify({ keys: Object.keys(out).length, pkts }));
+      }).catch(err => { console.error(err); process.exit(1); });
+    `;
+    const runS = spawnSync(process.execPath, ['-e', streamCheck], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(runS.status, 0, runS.stderr);
+    const streamRes = JSON.parse(runS.stdout);
+    assert.strictEqual(streamRes.keys, pn - 1, 'previewStream run returned all tracked frames');
+    assert(streamRes.pkts.length >= 1, 'previewStream emitted live progress packets');
+    const withYuv = streamRes.pkts.filter(p => p.yuv && p.pw > 0 && p.ph > 0);
+    assert(withYuv.length >= 1, 'previewStream emitted base64 color yuv frames');
+    for (const p of withYuv) {
+      assert(p.pw % 2 === 0 && p.ph % 2 === 0, `preview yuv dims are even (got ${p.pw}x${p.ph})`);
+      assert(Math.max(p.pw, p.ph) <= 360, `preview yuv long edge <= 360 (got ${p.pw}x${p.ph})`);
+      const decoded = Buffer.from(p.yuv, 'base64');
+      assert.strictEqual(decoded.length, (p.pw * p.ph * 3) >> 1, 'decoded YUV420p buffer size matches 1.5 * pw * ph');
+    }
+    const allTrailFrames = streamRes.pkts.flatMap(p => Array.isArray(p.trail) ? p.trail : []);
+    assert(allTrailFrames.length >= 1 && allTrailFrames.length <= pn - 1, 'streamed trail packets carry frame coordinates');
+    for (const [idx, q] of allTrailFrames) {
+      assert(Number.isInteger(idx) && q && Array.isArray(q.p) && Number.isFinite(q.p[0]) && Number.isFinite(q.p[1]), 'streamed trail point has valid coordinates');
+    }
+
+    // 3. Defocused turning face/nose with overlapping blinking eye, smile change, cheek fold distraction, and temporary 2-frame blank occlusion
+    const fw = 320, fh = 180, fn = 60;
+    const rawFace = path.join(tmpDir, 'face_turn.raw');
+    const mp4Face = path.join(tmpDir, 'face_turn.mp4');
+    const fBuf = Buffer.alloc(fw * fh * fn);
+    const facePos = f => {
+      const t = f / (fn - 1);
+      return [180 + t * 14 + Math.sin(t * Math.PI) * 5, 82 + t * 10, 1.0 + 0.12 * t, -0.09 * t];
+    };
+    for (let f = 0; f < fn; f++) {
+      const off = f * fw * fh;
+      if (f === 28 || f === 29) {
+        fBuf.fill(22, off, off + fw * fh);
+        continue;
+      }
+      const t = f / (fn - 1);
+      const [nx, ny, sc, roll] = facePos(f);
+      const co = Math.cos(roll), si = Math.sin(roll);
+      const smile = Math.max(0, 1 - t * 1.3);
+      const blink = f >= 18 && f <= 20;
+      const tmpF = new Float64Array(fw * fh);
+      for (let y = 0; y < fh; y++) for (let x = 0; x < fw; x++) {
+        let v = 85 + 32 * Math.cos(x * 0.025) + 12 * Math.sin(y * 0.03);
+        const dx0 = (x - nx) / sc, dy0 = (y - ny) / sc;
+        const lx = dx0 * co + dy0 * si, ly = -dx0 * si + dy0 * co;
+        const faceD = (lx * lx) / (30 * 30) + ((ly + 2) * (ly + 2)) / (42 * 42);
+        if (faceD < 1.3) {
+          const wSkin = 1 / (1 + Math.exp((faceD - 1.0) * 6));
+          let skin = 178 - 10 * (lx / 30) - 6 * (ly / 42);
+          const yawShift = t * 3.0;
+          skin += 12 * Math.exp(-((lx - yawShift * 0.15) * (lx - yawShift * 0.15)) / 22 - (ly * ly) / 50);
+          skin -= 9 * Math.exp(-((lx + 3.8) * (lx + 3.8)) / 7 - ((ly - 3.5) * (ly - 3.5)) / 5);
+          skin -= 9 * Math.exp(-((lx - 3.8) * (lx - 3.8)) / 7 - ((ly - 3.5) * (ly - 3.5)) / 5);
+          skin -= (22 + 12 * (1 - smile)) * Math.exp(-((lx - 14 + yawShift) * (lx - 14 + yawShift)) / 20 - ((ly - 2) * (ly - 2)) / 45);
+          skin -= (blink ? 55 : 42) * Math.exp(-((lx - 12) * (lx - 12)) / 16 - ((ly + 13) * (ly + 13)) / (blink ? 4 : 8));
+          skin -= (40 + 12 * smile) * Math.exp(-((lx - yawShift * 0.3) * (lx - yawShift * 0.3)) / 150 - ((ly - 14 + smile * 2) * (ly - 14 + smile * 2)) / 8);
+          v = v * (1 - wSkin) + skin * wSkin;
+        }
+        tmpF[y * fw + x] = Math.max(0, Math.min(255, v));
+      }
+      // 1-pass soft defocus blur
+      for (let y = 1; y < fh - 1; y++) for (let x = 1; x < fw - 1; x++) {
+        const i = y * fw + x;
+        fBuf[off + i] = Math.round((tmpF[i - fw] + tmpF[i - 1] + 4 * tmpF[i] + tmpF[i + 1] + tmpF[i + fw]) / 8);
+      }
+    }
+    fs.writeFileSync(rawFace, fBuf);
+    const encF = spawnSync(ffmpeg, ['-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', `${fw}x${fh}`, '-r', '24', '-i', rawFace, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '12', mp4Face], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(encF.status, 0, encF.stderr);
+
+    const [f0x, f0y] = facePos(0);
+    const jobF = path.join(tmpDir, 'job_face.json');
+    fs.writeFileSync(jobF, JSON.stringify({
+      seed: { region: { kind: 'rect', x: 1, y: 1, angle: 0, pts: [] }, p: [f0x, f0y], r: 15, reach: 20, a: 0, s: 1, c: [] },
+      start: 0, end: fn - 1, pivot: 0, mode: 'point',
+      channels: { position: true, rotation: false, scale: false, perspective: false },
+      quality: 'balanced', stop: false, recover: true, w: fw, h: fh, width: fw, height: fh, ffmpeg, input: mp4Face, fps: 24, inSec: 0,
+    }));
+    const runF = spawnSync(process.execPath, [path.join(__dirname, '../plugin/engine/track2d.js'), jobF], { encoding: 'utf8', windowsHide: true });
+    assert.strictEqual(runF.status, 0, runF.stderr);
+    const outF = JSON.parse(fs.readFileSync(jobF + '.out', 'utf8'));
+    assert(outF[28] && outF[28].lost && outF[29] && outF[29].lost, 'blank frames reported lost without hijacking onto cheek');
+    for (let f = 30; f < fn; f++) {
+      const q = outF[f];
+      assert(q && !q.lost, `turning nose frame ${f} recovered after occlusion`);
+      const [tx, ty] = facePos(f);
+      const err = Math.hypot(q.p[0] - tx, q.p[1] - ty);
+      assert(err < 3.0, `turning nose frame ${f} err=${err.toFixed(2)} px (stayed on nose, not distracted)`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nTotal passed: ${passed}`);

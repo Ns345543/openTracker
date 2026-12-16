@@ -488,6 +488,39 @@ function OT_getLayerInfo(trackIdx, clipIdx) {
     cropv = [crop.l, crop.t, crop.r, crop.b];
   }
 
+  var fxComp = OT_findComp(cl, 'Transform');
+  var fx = null;
+  if (fxComp) {
+    var fxPosProp = OT_findProp(fxComp, 'Position');
+    var fxAncProp = OT_findProp(fxComp, 'Anchor Point');
+    var fxScProp = OT_findProp(fxComp, 'Scale') || OT_findProp(fxComp, 'Scale Height');
+    var fxRotProp = OT_findProp(fxComp, 'Rotation');
+    var fxp = [nw * 0.5, nh * 0.5], fxa = [nw * 0.5, nh * 0.5], fxs = 100, fxr = 0;
+    if (fxPosProp) {
+      var fpv = fxPosProp.getValue();
+      if (fpv && fpv.length >= 2) {
+        var fpx = Math.abs(fpv[0]) > 2 || Math.abs(fpv[1]) > 2;
+        fxp = fpx ? [fpv[0], fpv[1]] : [fpv[0] * nw, fpv[1] * nh];
+      }
+    }
+    if (fxAncProp) {
+      var fav = fxAncProp.getValue();
+      if (fav && fav.length >= 2) {
+        var fax = Math.abs(fav[0]) > 2 || Math.abs(fav[1]) > 2;
+        fxa = fax ? [fav[0], fav[1]] : [fav[0] * nw, fav[1] * nh];
+      }
+    }
+    if (fxScProp) {
+      var fsv = fxScProp.getValue();
+      if (typeof fsv === 'number') fxs = fsv;
+    }
+    if (fxRotProp) {
+      var frv = fxRotProp.getValue();
+      if (typeof frv === 'number') fxr = frv;
+    }
+    fx = { pos: fxp, anchor: fxa, scale: fxs, rot: fxr };
+  }
+
   return OT_res({
     ok: true,
     name: cl.name,
@@ -504,6 +537,7 @@ function OT_getLayerInfo(trackIdx, clipIdx) {
     keyed: (posKeyed || scKeyed || rotKeyed),
     opKeyed: opKeyed,
     motion: { pos: pos, scale: scale, rot: rot, anchor: anchor, opBase: opBase, opOwn: !hasMask },
+    fx: fx,
     crop: crop,
     cropv: cropv
   });
@@ -1006,9 +1040,11 @@ function OT_applyChannels2D(payloadPath) {
     var motion = OT_findComp(ref.clip,'Motion');
     var fields = [], c = p.channels;
     if (c.position) fields.push(['Position','pos']);
+    if (c.anchor) fields.push(['Anchor Point','anchor']);
     if (c.rotation) fields.push(['Rotation','rot']);
     if (c.scale) fields.push(['Scale','scale']);
     if (!fields.length) return OT_res({ok:false,error:'Select a property first.'});
+    var nw = p.nw > 4 ? p.nw : p.seq.w, nh = p.nh > 4 ? p.nh : p.seq.h;
     var j,i,prop;
     for(j=0;j<fields.length;j++){
       prop=OT_findProp(motion,fields[j][0]);
@@ -1017,11 +1053,14 @@ function OT_applyChannels2D(payloadPath) {
     for(j=0;j<fields.length;j++){
       prop=OT_findProp(motion,fields[j][0]);
       var before=prop.getValue();
-      var normalized=fields[j][1]==='pos' && Math.abs(before[0])<=2 && Math.abs(before[1])<=2;
+      var vec=fields[j][1]==='pos' || fields[j][1]==='anchor';
+      var normalized=vec && Math.abs(before[0])<=2 && Math.abs(before[1])<=2;
+      var dimW=fields[j][1]==='anchor' ? nw : p.seq.w;
+      var dimH=fields[j][1]==='anchor' ? nh : p.seq.h;
       prop.setTimeVarying(true);
       for(i=0;i<p.keys.length;i++){
         var key=p.keys[i],val=key[fields[j][1]];
-        if(normalized)val=[val[0]/p.seq.w,val[1]/p.seq.h];
+        if(normalized)val=[val[0]/dimW,val[1]/dimH];
         OT_writeTrackingKey(prop,key.t,val,i===p.keys.length-1);
       }
     }
@@ -1097,17 +1136,21 @@ function OT_applyBlur2D(payloadPath) {
     var ax=base.anchor[0], ay=base.anchor[1];
     var anchorPixels=Math.abs(av[0])>2 || Math.abs(av[1])>2;
     if(fields.scale && uni && !uni.getValue())uni.setValue(true,true);
-    if(fields.position)anc.setValue(anchorPixels?[ax,ay]:[ax/w,ay/h],true);
+    if(!fields.anchor && (fields.position||fields.scale||fields.rotation))anc.setValue(anchorPixels?[ax,ay]:[ax/w,ay/h],true);
+    if(!fields.position && (fields.anchor||fields.scale||fields.rotation))pos.setValue(pixel?[ax,ay]:[ax/w,ay/h],true);
     if(use)use.setValue(false,true);
     if(shutter)shutter.setValue(p.blur===false?0:p.shutter,true);
     if(fields.position)pos.setTimeVarying(true);
+    if(fields.anchor)anc.setTimeVarying(true);
     if(fields.scale)sc.setTimeVarying(true);
     if(fields.rotation)rot.setTimeVarying(true);
     for(i=0;i<p.keys.length;i++){
       var k=p.keys[i],dx=k.pos[0]-base.pos[0],dy=k.pos[1]-base.pos[1];
       var x=ax+co*dx-si*dy,y=ay+si*dx+co*dy;
+      var ka=k.anchor || [ax,ay];
       var updateUI=i===p.keys.length-1;
       if(fields.position)OT_writeTrackingKey(pos,k.t,pixel?[x,y]:[x/w,y/h],updateUI);
+      if(fields.anchor)OT_writeTrackingKey(anc,k.t,anchorPixels?[ka[0],ka[1]]:[ka[0]/w,ka[1]/h],updateUI);
       if(fields.scale)OT_writeTrackingKey(sc,k.t,unitScale*k.scale/base.scale,updateUI);
       if(fields.rotation)OT_writeTrackingKey(rot,k.t,k.rot-base.rot,updateUI);
     }
