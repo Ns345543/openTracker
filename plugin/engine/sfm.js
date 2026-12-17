@@ -17,6 +17,7 @@ const {
   mat3TVec,
   det3,
   expSO3,
+  logSO3,
   eigSym,
   svd3,
   orthonormalize,
@@ -183,10 +184,12 @@ function normalizePts2D(pts) {
   return { norm, T };
 }
 
-function solve8Point(n1, T1, n2, T2, sampleIdx) {
+function solve8Point(n1, T1, n2, T2, sampleIdx, weights = null) {
   const AtA = new Float64Array(81);
   for (let k = 0; k < sampleIdx.length; k++) {
     const idx = sampleIdx[k];
+    const w = weights ? weights[k] : 1;
+    if (!(w > 0)) continue;
     const x1 = n1[idx][0], y1 = n1[idx][1];
     const x2 = n2[idx][0], y2 = n2[idx][1];
     const r = [
@@ -195,7 +198,7 @@ function solve8Point(n1, T1, n2, T2, sampleIdx) {
       x1, y1, 1,
     ];
     for (let i = 0; i < 9; i++) {
-      const ri = r[i];
+      const ri = r[i] * w;
       for (let j = i; j < 9; j++) {
         AtA[i * 9 + j] += ri * r[j];
       }
@@ -313,6 +316,37 @@ function estimateTwoViewE(uv1, uv2, f, cx, cy, k1, iters = 700, threshPx = 2.5) 
     }
   }
   if (!bestE || bestInliers.length < 12) return null;
+
+  // 2-round IRLS Essential refit on inliers (matching Tether 3D essential8 refit)
+  const fSq = f * f;
+  for (let refit = 0; refit < 2; refit++) {
+    if (bestInliers.length < 8) break;
+    const weights = new Float64Array(bestInliers.length);
+    for (let k = 0; k < bestInliers.length; k++) {
+      const idx = bestInliers[k];
+      const p1 = b1[idx], p2 = b2[idx];
+      const ex0 = bestE[0] * p1[0] + bestE[1] * p1[1] + bestE[2];
+      const ex1 = bestE[3] * p1[0] + bestE[4] * p1[1] + bestE[5];
+      const ex2 = bestE[6] * p1[0] + bestE[7] * p1[1] + bestE[8];
+      const etx0 = bestE[0] * p2[0] + bestE[3] * p2[1] + bestE[6];
+      const etx1 = bestE[1] * p2[0] + bestE[4] * p2[1] + bestE[7];
+      const c = p2[0] * ex0 + p2[1] * ex1 + ex2;
+      const denom = ex0 * ex0 + ex1 * ex1 + etx0 * etx0 + etx1 * etx1;
+      const err = denom > 1e-18 ? Math.sqrt((c * c * fSq) / denom) : threshPx;
+      weights[k] = 1 / (1 + err / Math.max(0.5, threshPx * 0.5));
+    }
+    const Eref = solve8Point(n1, T1, n2, T2, bestInliers, weights);
+    if (!Eref) break;
+    const scRef = sampsonScore(Eref, b1, b2, f, threshPx);
+    if (
+      scRef.inliers.length > bestInliers.length ||
+      (scRef.inliers.length >= bestInliers.length && scRef.sumErr < bestErr)
+    ) {
+      bestE = Eref;
+      bestInliers = scRef.inliers;
+      bestErr = scRef.sumErr;
+    }
+  }
 
   // Pick cheirality-consistent pose candidate
   const cam1 = { R: eye3(), t: [0, 0, 0] };
@@ -789,11 +823,11 @@ function solveFast(tracks, width, height, opts = {}) {
     track3D.set(initShared[shIdx].ti, initFit.pts[k]);
   }
 
-  function runBAOnInitialized(iters = 12, optF = false, outlierReject = 2.5) {
+  function runBAOnInitialized(iters = 12, optF = false, outlierReject = 2.5, onlyKfSet = null, maxObsPerPt = 60) {
     const activeKfs = [];
     const kfToBa = new Map();
     for (let ki = 0; ki < kfFrames.length; ki++) {
-      if (kfCams[ki]) {
+      if (kfCams[ki] && (!onlyKfSet || onlyKfSet.has(ki))) {
         kfToBa.set(ki, activeKfs.length);
         activeKfs.push(kfCams[ki]);
       }
@@ -809,7 +843,7 @@ function solveFast(tracks, width, height, opts = {}) {
       ptArr.push(xyz.slice());
     }
 
-    const obs = [];
+    const obsByPtRaw = Array.from({ length: ptIds.length }, () => []);
     for (let ki = 0; ki < kfFrames.length; ki++) {
       const baCam = kfToBa.get(ki);
       if (baCam == null) continue;
@@ -820,7 +854,20 @@ function solveFast(tracks, width, height, opts = {}) {
         const uv = getTrackPt(tracks[ti], fr);
         const pr = projectPoint(activeKfs[baCam], ptArr[baPt], f, cx, cy, k1);
         if (pr && (!outlierReject || Math.hypot(pr.u - uv[0], pr.v - uv[1]) < outlierReject * 4)) {
-          obs.push({ cam: baCam, pt: baPt, u: uv[0], v: uv[1] });
+          obsByPtRaw[baPt].push({ cam: baCam, pt: baPt, u: uv[0], v: uv[1] });
+        }
+      }
+    }
+    const obs = [];
+    for (let pi = 0; pi < obsByPtRaw.length; pi++) {
+      const list = obsByPtRaw[pi];
+      if (list.length <= maxObsPerPt) {
+        for (let j = 0; j < list.length; j++) obs.push(list[j]);
+      } else {
+        // Uniformly cap per-point observations so Schur solves remain bounded and fast
+        const step = list.length / maxObsPerPt;
+        for (let j = 0; j < maxObsPerPt; j++) {
+          obs.push(list[Math.min(list.length - 1, Math.floor(j * step))]);
         }
       }
     }
@@ -862,6 +909,128 @@ function solveFast(tracks, width, height, opts = {}) {
       }
     }
     return res;
+  }
+
+  function interpSO3Pose(cA, cB, ratio) {
+    // Geodesic SO(3) + camera-center interpolation / constant-velocity extrapolation
+    const Rrel = mat3Mul(cB.R, mat3T(cA.R));
+    const omega = logSO3(Rrel);
+    const R = orthonormalize(mat3Mul(expSO3(scale3(omega, ratio)), cA.R));
+    const ca = scale3(mat3TVec(cA.R, cA.t), -1);
+    const cb = scale3(mat3TVec(cB.R, cB.t), -1);
+    const C = add3(ca, scale3(sub3(cb, ca), ratio));
+    return { R, t: scale3(mat3Vec(R, C), -1) };
+  }
+
+  function runLocalRecovery(centerKi, windowKfs = 40) {
+    const localSet = new Set();
+    let count = 0;
+    for (let d = 0; d < kfFrames.length && count < windowKfs; d++) {
+      for (const k of d === 0 ? [centerKi] : [centerKi - d, centerKi + d]) {
+        if (k >= 0 && k < kfFrames.length && kfCams[k]) {
+          localSet.add(k);
+          count++;
+        }
+      }
+    }
+    triangulatePendingTracks();
+    if (localSet.size >= 3) {
+      runBAOnInitialized(10, false, 3.0, localSet, 40);
+      triangulatePendingTracks();
+    }
+  }
+
+  function bridgeFramePose(frTarget, frRef, refCam, frPrev, prevCam) {
+    // Gather shared 2D tracks between frRef and frTarget
+    const refMap = new Map();
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const uv = getTrackPt(tracks[ti], frRef);
+      if (uv) refMap.set(ti, uv);
+    }
+    const sh = [];
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const uvRef = refMap.get(ti);
+      if (!uvRef) continue;
+      const uvCur = getTrackPt(tracks[ti], frTarget);
+      if (uvCur) sh.push({ ti, uv1: uvRef, uv2: uvCur });
+    }
+    if (sh.length >= 18) {
+      const eFit = estimateTwoViewE(
+        sh.map((s) => s.uv1),
+        sh.map((s) => s.uv2),
+        f,
+        cx,
+        cy,
+        k1,
+        350,
+        2.5
+      );
+      if (eFit && eFit.cam2) {
+        const Rrel = eFit.cam2.R;
+        const trel = eFit.cam2.t;
+        const Rnew = orthonormalize(mat3Mul(Rrel, refCam.R));
+        const tRotOnly = mat3Vec(Rrel, refCam.t);
+
+        // Tier 1: Fit scale scalar s against known 3D points observed in frTarget
+        const sVals = [];
+        for (let k = 0; k < sh.length; k++) {
+          const xyz = track3D.get(sh[k].ti);
+          if (!xyz) continue;
+          const Xr = add3(mat3Vec(Rnew, xyz), tRotOnly);
+          const b = toBearing(sh[k].uv2[0], sh[k].uv2[1], f, cx, cy, k1);
+          const numX = Xr[0] - b[0] * Xr[2];
+          const denX = b[0] * trel[2] - trel[0];
+          if (Math.abs(denX) > 1e-4) {
+            const sx = numX / denX;
+            if (sx > 1e-4 && Xr[2] + sx * trel[2] > 1e-3) sVals.push(sx);
+          }
+          const numY = Xr[1] - b[1] * Xr[2];
+          const denY = b[1] * trel[2] - trel[1];
+          if (Math.abs(denY) > 1e-4) {
+            const sy = numY / denY;
+            if (sy > 1e-4 && Xr[2] + sy * trel[2] > 1e-3) sVals.push(sy);
+          }
+        }
+        if (sVals.length >= 6) {
+          const sMed = median(sVals);
+          const candCam = { R: Rnew, t: add3(tRotOnly, scale3(trel, sMed)) };
+          const errs = [];
+          for (let k = 0; k < sh.length; k++) {
+            const xyz = track3D.get(sh[k].ti);
+            if (!xyz) continue;
+            const pr = projectPoint(candCam, xyz, f, cx, cy, k1);
+            if (pr) errs.push(Math.hypot(pr.u - sh[k].uv2[0], pr.v - sh[k].uv2[1]));
+          }
+          if (errs.length >= 4 && median(errs) < 4.5) {
+            return { cam: candCam, tier: 1 };
+          }
+        }
+
+        // Tier 2: Essential direction + constant-speed translation magnitude
+        if (prevCam && frPrev != null && frRef !== frPrev) {
+          const cRef = scale3(mat3TVec(refCam.R, refCam.t), -1);
+          const cPrev = scale3(mat3TVec(prevCam.R, prevCam.t), -1);
+          const speed = norm3(sub3(cRef, cPrev)) / Math.max(1, Math.abs(frRef - frPrev));
+          const sVel = speed * Math.abs(frTarget - frRef);
+          if (sVel > 1e-6) {
+            return { cam: { R: Rnew, t: add3(tRotOnly, scale3(trel, sVel)) }, tier: 2 };
+          }
+        }
+      }
+    }
+
+    // Tier 3: Pure-rotation SVD fit + extrapolated center
+    const Rrel = sh.length >= 6
+      ? estimateRotationOnly(sh.map((s) => s.uv1), sh.map((s) => s.uv2), f, cx, cy, k1)
+      : null;
+    const R = Rrel ? orthonormalize(mat3Mul(Rrel, refCam.R)) : refCam.R.slice();
+    let C = scale3(mat3TVec(refCam.R, refCam.t), -1);
+    if (prevCam && frPrev != null && frRef !== frPrev) {
+      const cPrev = scale3(mat3TVec(prevCam.R, prevCam.t), -1);
+      const dt = (frTarget - frRef) / (frRef - frPrev);
+      C = add3(C, scale3(sub3(C, cPrev), dt));
+    }
+    return { cam: { R, t: scale3(mat3Vec(R, C), -1) }, tier: 3 };
   }
 
   function triangulatePendingTracks() {
@@ -921,41 +1090,18 @@ function solveFast(tracks, width, height, opts = {}) {
     }
     if (prev1 >= 0 && next1 >= 0) {
       const ratio = (kfFrames[targetKi] - kfFrames[prev1]) / Math.max(1, kfFrames[next1] - kfFrames[prev1]);
-      const cA = kfCams[prev1], cB = kfCams[next1];
-      return {
-        R: orthonormalize(cA.R.map((v, i) => v + (cB.R[i] - v) * ratio)),
-        t: [
-          cA.t[0] + (cB.t[0] - cA.t[0]) * ratio,
-          cA.t[1] + (cB.t[1] - cA.t[1]) * ratio,
-          cA.t[2] + (cB.t[2] - cA.t[2]) * ratio,
-        ],
-      };
+      return { hold: kfCams[prev1], vel: interpSO3Pose(kfCams[prev1], kfCams[next1], ratio), prev1, prev2 };
     }
     if (prev1 >= 0 && prev2 >= 0) {
-      const cA = kfCams[prev2], cB = kfCams[prev1];
-      const dt = (kfFrames[targetKi] - kfFrames[prev1]) / Math.max(1, kfFrames[prev1] - kfFrames[prev2]);
-      return {
-        R: orthonormalize(cB.R.map((v, i) => v + (v - cA.R[i]) * dt)),
-        t: [
-          cB.t[0] + (cB.t[0] - cA.t[0]) * dt,
-          cB.t[1] + (cB.t[1] - cA.t[1]) * dt,
-          cB.t[2] + (cB.t[2] - cA.t[2]) * dt,
-        ],
-      };
+      const ratio = (kfFrames[targetKi] - kfFrames[prev2]) / Math.max(1, kfFrames[prev1] - kfFrames[prev2]);
+      return { hold: kfCams[prev1], vel: interpSO3Pose(kfCams[prev2], kfCams[prev1], ratio), prev1, prev2 };
     }
     if (next1 >= 0 && next2 >= 0) {
-      const cA = kfCams[next2], cB = kfCams[next1];
-      const dt = (kfFrames[next1] - kfFrames[targetKi]) / Math.max(1, kfFrames[next2] - kfFrames[next1]);
-      return {
-        R: orthonormalize(cB.R.map((v, i) => v + (v - cA.R[i]) * dt)),
-        t: [
-          cB.t[0] + (cB.t[0] - cA.t[0]) * dt,
-          cB.t[1] + (cB.t[1] - cA.t[1]) * dt,
-          cB.t[2] + (cB.t[2] - cA.t[2]) * dt,
-        ],
-      };
+      const ratio = (kfFrames[targetKi] - kfFrames[next2]) / Math.max(1, kfFrames[next1] - kfFrames[next2]);
+      return { hold: kfCams[next1], vel: interpSO3Pose(kfCams[next2], kfCams[next1], ratio), prev1: next1, prev2: next2 };
     }
-    return prev1 >= 0 ? kfCams[prev1] : kfCams[next1];
+    const base = prev1 >= 0 ? kfCams[prev1] : kfCams[next1];
+    return { hold: base, vel: base, prev1: prev1 >= 0 ? prev1 : next1, prev2: -1 };
   }
 
   let registeredSinceBA = 0;
@@ -969,30 +1115,49 @@ function solveFast(tracks, width, height, opts = {}) {
       const uv = getTrackPt(tracks[ti], fr);
       obs3D2D.push({ X: xyz, u: uv[0], v: uv[1] });
     }
-    const pred = predictFromNeighbors(ki);
-    let poseRes = obs3D2D.length >= 6 ? resect(obs3D2D, pred, f, cx, cy, k1, 3.5) : null;
+    const predInfo = predictFromNeighbors(ki);
+    const pickBestResect = (obs) => {
+      if (obs.length < 6) return null;
+      const rHold = predInfo.hold ? resect(obs, predInfo.hold, f, cx, cy, k1, 3.5) : null;
+      const rVel = (predInfo.vel && predInfo.vel !== predInfo.hold)
+        ? resect(obs, predInfo.vel, f, cx, cy, k1, 3.5)
+        : null;
+      if (!rHold) return rVel;
+      if (!rVel) return rHold;
+      return rVel.inliers > rHold.inliers || (rVel.inliers === rHold.inliers && rVel.err < rHold.err)
+        ? rVel
+        : rHold;
+    };
 
-    if (!poseRes && pred) {
-      // Pure rotation / fallback bridge using nearest solved keyframe
-      let refKi = -1;
-      let refDist = Infinity;
-      for (let k = 0; k < kfFrames.length; k++) {
-        if (kfCams[k] && Math.abs(k - ki) < refDist) {
-          refDist = Math.abs(k - ki);
-          refKi = k;
-        }
+    let poseRes = pickBestResect(obs3D2D);
+    if (!poseRes && predInfo.prev1 >= 0) {
+      // Recovery local BA + local re-triangulation before retrying PnP
+      runLocalRecovery(predInfo.prev1, 40);
+      const retryObs = [];
+      for (const ti of tracksAtKf[ki]) {
+        const xyz = track3D.get(ti);
+        if (!xyz) continue;
+        const uv = getTrackPt(tracks[ti], fr);
+        retryObs.push({ X: xyz, u: uv[0], v: uv[1] });
       }
-      if (refKi >= 0) {
-        const sh = sharedTracks(refKi, ki);
-        const Rrel = sh.length >= 6
-          ? estimateRotationOnly(sh.map((s) => s.uv1), sh.map((s) => s.uv2), f, cx, cy, k1)
-          : null;
-        kfCams[ki] = Rrel
-          ? { R: orthonormalize(mat3Mul(Rrel, kfCams[refKi].R)), t: pred.t.slice() }
-          : { R: pred.R.slice(), t: pred.t.slice() };
-      }
-    } else if (poseRes) {
+      poseRes = pickBestResect(retryObs);
+    }
+
+    if (poseRes) {
       kfCams[ki] = poseRes.cam;
+    } else if (predInfo.prev1 >= 0) {
+      const refKi = predInfo.prev1;
+      const prevKi = predInfo.prev2 >= 0 ? predInfo.prev2 : null;
+      const bridged = bridgeFramePose(
+        fr,
+        kfFrames[refKi],
+        kfCams[refKi],
+        prevKi != null ? kfFrames[prevKi] : null,
+        prevKi != null ? kfCams[prevKi] : null
+      );
+      kfCams[ki] = bridged.cam;
+    } else if (predInfo.hold) {
+      kfCams[ki] = { R: predInfo.hold.R.slice(), t: predInfo.hold.t.slice() };
     }
 
     registeredSinceBA++;
@@ -1007,12 +1172,32 @@ function solveFast(tracks, width, height, opts = {}) {
   }
 
   report(.76, 'Refining 3D points');
-  // Final global Bundle Adjustment rounds (two-stage outlier tightening)
+  // Three global Bundle Adjustment rounds tightening 2.5 -> 2.5 -> 1.6 px
   triangulatePendingTracks();
-  runBAOnInitialized(12, opts.optF !== false, 2.5);
+  runBAOnInitialized(15, opts.optF !== false, 2.5);
   triangulatePendingTracks();
-  report(.84, 'Optimizing camera motion');
-  const baRes = runBAOnInitialized(12, opts.optF !== false, 1.6) || { rms: 0, inliers: 0 };
+  report(.81, 'Expanding feature cloud');
+  runBAOnInitialized(15, opts.optF !== false, 2.5);
+  triangulatePendingTracks();
+  report(.86, 'Optimizing camera motion');
+  const baRes = runBAOnInitialized(15, opts.optF !== false, 1.6) || { rms: 0, inliers: 0 };
+
+  // Tight final recovery pass (< 1.5 px) for any poorly constrained keyframes
+  for (let ki = 0; ki < kfFrames.length; ki++) {
+    if (kfCams[ki]) continue;
+    const fr = kfFrames[ki];
+    const obs3D2D = [];
+    for (const ti of tracksAtKf[ki]) {
+      const xyz = track3D.get(ti);
+      if (!xyz) continue;
+      const uv = getTrackPt(tracks[ti], fr);
+      obs3D2D.push({ X: xyz, u: uv[0], v: uv[1] });
+    }
+    const predInfo = predictFromNeighbors(ki);
+    const rec = obs3D2D.length >= 6 && predInfo.vel ? resect(obs3D2D, predInfo.vel, f, cx, cy, k1, 2.0) : null;
+    if (rec && rec.err <= 1.5) kfCams[ki] = rec.cam;
+    else if (predInfo.vel) kfCams[ki] = predInfo.vel;
+  }
 
   // Normalize scene depth so median point depth across initialized keyframes is 10 units
   const depths = [];
@@ -1066,15 +1251,7 @@ function solveFast(tracks, width, height, opts = {}) {
     let seed = null;
     if (pFr >= 0 && nFr >= 0) {
       const a = (fr - pFr) / (nFr - pFr);
-      const cA = allCams[pFr], cB = allCams[nFr];
-      seed = {
-        R: orthonormalize(cA.R.map((v, i) => v + (cB.R[i] - v) * a)),
-        t: [
-          cA.t[0] + (cB.t[0] - cA.t[0]) * a,
-          cA.t[1] + (cB.t[1] - cA.t[1]) * a,
-          cA.t[2] + (cB.t[2] - cA.t[2]) * a,
-        ],
-      };
+      seed = interpSO3Pose(allCams[pFr], allCams[nFr], a);
     } else if (pFr >= 0) {
       seed = allCams[pFr];
     } else if (nFr >= 0) {
@@ -1085,7 +1262,13 @@ function solveFast(tracks, width, height, opts = {}) {
 
     const obs = frameTracks[fr];
     const pnp = obs.length >= 6 ? resect(obs, seed, f, cx, cy, k1, 3.5) : null;
-    allCams[fr] = pnp ? pnp.cam : seed;
+    if (pnp) {
+      allCams[fr] = pnp.cam;
+    } else if (pFr >= 0) {
+      allCams[fr] = bridgeFramePose(fr, pFr, allCams[pFr], nFr >= 0 ? nFr : null, nFr >= 0 ? allCams[nFr] : null).cam;
+    } else {
+      allCams[fr] = seed;
+    }
   }
 
   report(.98, 'Checking reprojection error');
@@ -1142,6 +1325,7 @@ function solveFast(tracks, width, height, opts = {}) {
       points: pointsOut.length,
       tracks: tracks.length,
       keyframes: kfFrames.length,
+      registered: allCams.filter(Boolean).length,
       consistency,
       ms: Date.now() - startTime,
     },

@@ -105,7 +105,51 @@ function applyIgnore(tracks, ignores) {
   });
 }
 
-function solveWorker(tracksPrefix, k1, fov, outPath, onStep) {
+function windowTracks(tracks, fromFrame, toFrame) {
+  const out = [];
+  for (let i = 0; i < tracks.length; i++) {
+    const tr = tracks[i];
+    const s = Math.max(fromFrame, tr.start);
+    const e = Math.min(toFrame - 1, tr.start + tr.len - 1);
+    const len = e - s + 1;
+    if (len < 6) continue;
+    out.push({
+      id: tr.id,
+      start: s - fromFrame,
+      len,
+      pts: tr.pts.subarray(2 * (s - tr.start), 2 * (e - tr.start + 1)),
+    });
+  }
+  return out;
+}
+
+function scoreTrackConsistency(solve, tracks) {
+  if (!solve || !solve.ok || !solve.cams) return { score: Infinity, n: 0 };
+  const errs = [];
+  for (let i = 0; i < tracks.length; i++) {
+    const tr = tracks[i];
+    if (tr.len < 12) continue;
+    const camList = [];
+    const uvList = [];
+    for (let k = 0; k < tr.len; k++) {
+      const cam = solve.cams[tr.start + k];
+      if (cam) {
+        camList.push(cam);
+        uvList.push([tr.pts[2 * k], tr.pts[2 * k + 1]]);
+      }
+    }
+    if (camList.length < 10) continue;
+    const tri = triangulateMulti(camList, uvList, solve.f, solve.cx, solve.cy, solve.k1 || 0);
+    if (tri && Number.isFinite(tri.rms)) errs.push(tri.rms);
+  }
+  if (errs.length < 30) return { score: Infinity, n: errs.length };
+  errs.sort((a, b) => a - b);
+  const p50 = errs[Math.floor(errs.length * 0.5)];
+  const p75 = errs[Math.floor(errs.length * 0.75)];
+  return { score: p50 + 0.5 * p75, n: errs.length };
+}
+
+function solveWorker(tracksPrefix, k1, fov, fromFr, toFr, onStep) {
   return new Promise((resolve, reject) => {
     const args = [
       __filename,
@@ -113,7 +157,8 @@ function solveWorker(tracksPrefix, k1, fov, outPath, onStep) {
       '--tracks', tracksPrefix,
       '--k1', String(k1),
       '--fov', String(fov || 60),
-      '--out', outPath,
+      '--from', String(fromFr),
+      '--to', String(toFr),
     ];
 
     const child = spawn(process.execPath, args, {
@@ -151,70 +196,69 @@ function solveWorker(tracksPrefix, k1, fov, outPath, onStep) {
   });
 }
 
-async function runLensSearch(tracksPrefix, data, fov, tmpPrefix, onProgress) {
+async function runLensSearch(tracksPrefix, data, fov, _tmpPrefix, onProgress) {
+  const totalFrames = data.frames || 0;
+  const winLen = Math.min(totalFrames, 110);
+  const fromFr = Math.max(0, Math.floor((totalFrames - winLen) / 3));
+  const toFr = fromFr + winLen;
   const coarseGrid = [0, 0.15, 0.3, 0.45];
-  // Aggregate actual progress from every candidate, including long refinement passes.
-  async function candidates(grid, prefix, start, span, label) {
+
+  async function candidates(grid, start, span, label) {
     const fractions = grid.map(() => 0);
     let last = -1;
-    const limit=Math.min(grid.length,require('./workflow2').profile().threads);
-    const results=new Array(grid.length);
-    async function solveOne(k1,i){
-      const update = p => {
+    const limit = Math.min(grid.length, require('./workflow2').profile().threads);
+    const results = new Array(grid.length);
+    async function solveOne(k1, i) {
+      const update = (p) => {
         fractions[i] = p;
-        const value = start + span * fractions.reduce((a,b)=>a+b,0)/grid.length;
-        if (onProgress && Math.floor(value*100) > last) {
-          last = Math.floor(value*100);
+        const value = start + (span * fractions.reduce((a, b) => a + b, 0)) / grid.length;
+        if (onProgress && Math.floor(value * 100) > last) {
+          last = Math.floor(value * 100);
           onProgress(value, label);
         }
       };
-      const result = await solveWorker(tracksPrefix,k1,fov, `${tmpPrefix}.${prefix}${i}.json`,update).catch(()=>null);
+      const result = await solveWorker(tracksPrefix, k1, fov, fromFr, toFr, update).catch(() => null);
       update(1);
       return result;
     }
-    let index=0;
-    await Promise.all(Array.from({length:limit},async()=>{
-      while(index<grid.length){
-        const i=index++;
-        results[i]=await solveOne(grid[i],i);
+    let index = 0;
+    await Promise.all(Array.from({ length: limit }, async () => {
+      while (index < grid.length) {
+        const i = index++;
+        results[i] = await solveOne(grid[i], i);
       }
     }));
-    return results;
-  }
-  const coarseRes = await candidates(coarseGrid, 'c', 0, .62, 'Testing lens distortion');
-  let best = null;
-  for (let i = 0; i < coarseRes.length; i++) {
-    const r = coarseRes[i];
-    if (r && r.ok && (!best || r.consistency > best.consistency)) {
-      best = r;
-    }
-  }
-  if (!best) {
-    return solveFast(data.tracks, data.width, data.height, {
-      frames: data.frames,
-      fov,
-      k1: 0,
-      onProgress: (p,msg) => onProgress && onProgress(.62+.38*p,msg),
-    });
+    return results.filter(Boolean);
   }
 
-  const fineGrid = [best.k1 - 0.075, best.k1 + 0.075].filter((v) => v >= -0.2 && v <= 0.8);
-  const fineRes = await candidates(fineGrid, 'f', .62, .38, 'Refining lens distortion');
-  let bestFile = best.outPath;
-  for (const r of fineRes) {
-    if (r && r.ok && r.consistency > best.consistency) {
-      best = r;
-      bestFile = r.outPath;
+  const coarseRes = await candidates(coarseGrid, 0, 0.45, 'Testing lens distortion');
+  const validCoarse = coarseRes
+    .filter((r) => Number.isFinite(r.score))
+    .sort((a, b) => a.score - b.score);
+  let allRes = coarseRes.slice();
+  if (validCoarse.length && validCoarse[0].k1 > 0) {
+    const fineGrid = [validCoarse[0].k1 - 0.075, validCoarse[0].k1 + 0.075].filter((v) => v > 0 && v <= 0.8);
+    if (fineGrid.length) {
+      const fineRes = await candidates(fineGrid, 0.45, 0.2, 'Refining lens distortion');
+      allRes = allRes.concat(fineRes);
     }
   }
-  const solve = JSON.parse(fs.readFileSync(bestFile, 'utf8'));
-  for (let i = 0; i < coarseGrid.length; i++) {
-    try { fs.unlinkSync(`${tmpPrefix}.c${i}.json`); } catch (_) {}
+  const scored = allRes.filter((r) => Number.isFinite(r.score)).sort((a, b) => a.score - b.score);
+  const zero = allRes.find((r) => r.k1 === 0);
+  let bestK1 = 0;
+  if (scored.length) {
+    const best = scored[0];
+    if (!zero || !Number.isFinite(zero.score) || best.score <= 0.93 * zero.score) {
+      bestK1 = best.k1;
+    }
   }
-  for (let i = 0; i < fineGrid.length; i++) {
-    try { fs.unlinkSync(`${tmpPrefix}.f${i}.json`); } catch (_) {}
-  }
-  return solve;
+  if (onProgress) onProgress(0.65, `Solving full clip (k1=${bestK1.toFixed(3)})`);
+  return solveFast(data.tracks, data.width, data.height, {
+    frames: data.frames,
+    fov,
+    k1: bestK1,
+    onProgress: (p, msg) => onProgress && onProgress(0.65 + 0.35 * p, msg),
+  });
 }
 
 async function cmdProbe(flags) {
@@ -232,7 +276,7 @@ async function cmdAnalyze(flags) {
   const duration = flags.duration ? parseFloat(flags.duration) : 0;
   const fps = flags.fps ? parseFloat(flags.fps) : 0;
   const width = flags.width ? parseInt(flags.width, 10) : 960;
-  const features = flags.features ? parseInt(flags.features, 10) : 800;
+  const features = flags.features ? parseInt(flags.features, 10) : 900;
   const fov = flags.fov ? parseFloat(flags.fov) : 60;
   const useLens = !!flags.lens;
   const previewsDir = flags.previews || null;
@@ -247,7 +291,7 @@ async function cmdAnalyze(flags) {
   const estFrames = Math.max(1, Math.round(effDur * effFps));
   const autoFeatures = flags.features
     ? features
-    : (width <= 540 ? 480 : width <= 720 ? 640 : 850);
+    : (width <= 540 ? 520 : width <= 720 ? 720 : 900);
 
   const cv = await loadCV();
   let tracker = null;
@@ -381,20 +425,37 @@ async function cmdSolveK1(flags) {
   const tracksPrefix = flags.tracks;
   const k1 = parseFloat(flags.k1 || '0');
   const fov = parseFloat(flags.fov || '60');
-  const outPath = flags.out;
   const data = loadTracks(tracksPrefix);
-  const solve = solveFast(data.tracks, data.width, data.height, {
-    frames: data.frames,
+  const fromFr = flags.from != null ? parseInt(flags.from, 10) : 0;
+  const toFr = flags.to != null ? parseInt(flags.to, 10) : data.frames;
+  const winLen = Math.max(1, toFr - fromFr);
+  const winTracks = (fromFr > 0 || toFr < data.frames)
+    ? windowTracks(data.tracks, fromFr, toFr)
+    : data.tracks;
+  const solve = solveFast(winTracks, data.width, data.height, {
+    frames: winLen,
     fov,
     k1,
-    onProgress: progress => emit({progress}),
+    maxKeyframes: 40,
+    onProgress: (progress) => emit({ progress }),
   });
-  fs.writeFileSync(outPath, JSON.stringify(solve));
+  let score = Infinity;
+  let n = 0;
+  if (solve.ok && (solve.stats ? solve.stats.registered : 0) >= 0.8 * winLen) {
+    const c = scoreTrackConsistency(solve, winTracks);
+    score = c.score;
+    n = c.n;
+  }
+  if (flags.out) {
+    fs.writeFileSync(flags.out, JSON.stringify(solve));
+  }
   emit({
     ok: !!solve.ok,
     k1,
+    score,
+    n,
     consistency: solve.stats ? solve.stats.consistency : 0,
-    outPath,
+    outPath: flags.out || null,
   });
 }
 
@@ -407,6 +468,7 @@ async function cmdDepth(flags) {
   const frameIdx = parseInt(flags.frame || '0', 10);
   const cxPt = parseFloat(flags.x || '0');
   const cyPt = parseFloat(flags.y || '0');
+  const winHalf = parseInt(flags.span || '45', 10);
   const input = flags.input;
   if (!solvePath) throw new Error('--solve is required');
 
@@ -417,11 +479,10 @@ async function cmdDepth(flags) {
     return;
   }
 
-  // Try local LK optical flow around clicked (x, y) if source video is available
+  // Try local LK optical flow around clicked (x, y) across +/- 45 frames if source video is available
   if (input && fs.existsSync(input)) {
     try {
       const fps = solve.fps || 30;
-      const winHalf = 4;
       const startFr = Math.max(0, frameIdx - winHalf);
       const endFr = Math.min(solve.frames - 1, frameIdx + winHalf);
       const numFr = endFr - startFr + 1;
@@ -431,7 +492,7 @@ async function cmdDepth(flags) {
           input,
           {
             start: startFr / fps,
-            duration: (numFr + 0.5) / fps,
+            duration: (numFr + 1.5) / fps,
             fps,
             width: solve.width,
           },
@@ -445,7 +506,7 @@ async function cmdDepth(flags) {
           const cv = await loadCV();
           const W = solve.width, H = solve.height;
           const seedPts = [];
-          const step = Math.max(6, Math.round(W * 0.015));
+          const step = Math.max(5, Math.round(W * 0.006));
           for (let dy = -1; dy <= 1; dy++) {
             for (let dx = -1; dx <= 1; dx++) {
               const px = Math.max(6, Math.min(W - 7, cxPt + dx * step));
@@ -461,42 +522,59 @@ async function cmdDepth(flags) {
             30,
             0.01
           );
+          const initFlag = cv.OPTFLOW_USE_INITIAL_FLOW || 4;
 
           function traceDirection(dir) {
             let prevG = new cv.Mat(H, W, cv.CV_8UC1);
             prevG.data.set(grayFrames[refLocal]);
-            let curPts = seedPts.map((p) => p.slice());
+            const curPts = seedPts.map((p) => p.slice());
+            const curVel = seedPts.map(() => [0, 0]);
 
             for (let l = refLocal + dir; l >= 0 && l < grayFrames.length; l += dir) {
+              const activeIdx = [];
+              for (let i = 0; i < curPts.length; i++) {
+                if (curPts[i]) activeIdx.push(i);
+              }
+              if (!activeIdx.length) break;
+
               const curG = new cv.Mat(H, W, cv.CV_8UC1);
               curG.data.set(grayFrames[l]);
-              const N = curPts.length;
-              const flat = new Float32Array(N * 2);
-              for (let i = 0; i < N; i++) {
-                flat[i * 2] = curPts[i][0];
-                flat[i * 2 + 1] = curPts[i][1];
+              const N = activeIdx.length;
+              const flat0 = new Float32Array(N * 2);
+              const flat1 = new Float32Array(N * 2);
+              for (let k = 0; k < N; k++) {
+                const idx = activeIdx[k];
+                flat0[k * 2] = curPts[idx][0];
+                flat0[k * 2 + 1] = curPts[idx][1];
+                flat1[k * 2] = curPts[idx][0] + curVel[idx][0];
+                flat1[k * 2 + 1] = curPts[idx][1] + curVel[idx][1];
               }
-              const p0 = cv.matFromArray(N, 1, cv.CV_32FC2, flat);
-              const p1 = new cv.Mat();
-              const back = new cv.Mat();
+              const p0 = cv.matFromArray(N, 1, cv.CV_32FC2, flat0);
+              const p1 = cv.matFromArray(N, 1, cv.CV_32FC2, flat1);
+              const back = cv.matFromArray(N, 1, cv.CV_32FC2, flat0);
               const st1 = new cv.Mat();
               const st2 = new cv.Mat();
               const e1 = new cv.Mat();
               const e2 = new cv.Mat();
-              cv.calcOpticalFlowPyrLK(prevG, curG, p0, p1, st1, e1, win, 5, criteria, 0);
-              cv.calcOpticalFlowPyrLK(curG, prevG, p1, back, st2, e2, win, 5, criteria, 0);
+              cv.calcOpticalFlowPyrLK(prevG, curG, p0, p1, st1, e1, win, 5, criteria, initFlag, 0.0001);
+              cv.calcOpticalFlowPyrLK(curG, prevG, p1, back, st2, e2, win, 5, criteria, initFlag, 0.0001);
 
-              for (let i = 0; i < N; i++) {
-                if (!curPts[i]) continue;
-                const nx = p1.data32F[i * 2], ny = p1.data32F[i * 2 + 1];
-                const bx = back.data32F[i * 2], by = back.data32F[i * 2 + 1];
+              for (let k = 0; k < N; k++) {
+                const idx = activeIdx[k];
+                const ox = curPts[idx][0], oy = curPts[idx][1];
+                const nx = p1.data32F[k * 2], ny = p1.data32F[k * 2 + 1];
+                const bx = back.data32F[k * 2], by = back.data32F[k * 2 + 1];
                 if (
-                  st1.data[i] === 1 &&
-                  st2.data[i] === 1 &&
-                  Math.hypot(bx - curPts[i][0], by - curPts[i][1]) < 0.9
+                  st1.data[k] === 1 &&
+                  st2.data[k] === 1 &&
+                  Math.hypot(bx - ox, by - oy) < 0.8 &&
+                  nx > 2 && ny > 2 && nx < W - 3 && ny < H - 3
                 ) {
-                  curPts[i] = [nx, ny];
-                  tracksBySeed[i].push({ fr: startFr + l, uv: [nx, ny] });
+                  curVel[idx] = [nx - ox, ny - oy];
+                  curPts[idx] = [nx, ny];
+                  tracksBySeed[idx].push({ fr: startFr + l, uv: [nx, ny] });
+                } else {
+                  curPts[idx] = null;
                 }
               }
               p0.delete(); p1.delete(); back.delete();
@@ -513,7 +591,7 @@ async function cmdDepth(flags) {
           const zSamples = [];
           for (let i = 0; i < tracksBySeed.length; i++) {
             const obs = tracksBySeed[i];
-            if (obs.length < 3) continue;
+            if (obs.length < 8) continue;
             const camList = [];
             const uvList = [];
             for (const o of obs) {
@@ -522,17 +600,19 @@ async function cmdDepth(flags) {
                 uvList.push(o.uv);
               }
             }
+            if (camList.length < 8) continue;
             const tri = triangulateMulti(camList, uvList, solve.f, solve.cx, solve.cy, solve.k1 || 0);
-            if (tri && tri.rms < 3.0) {
+            if (tri && tri.rms <= 8.0) {
               const pz =
                 cam0.R[6] * tri.X[0] + cam0.R[7] * tri.X[1] + cam0.R[8] * tri.X[2] + cam0.t[2];
               if (pz > 0.2 && pz < 500) zSamples.push(pz);
             }
           }
-          if (zSamples.length >= 2) {
+          if (zSamples.length >= 3) {
             zSamples.sort((a, b) => a - b);
             const med = zSamples[zSamples.length >> 1];
-            emit({ ok: true, z: med, n: zSamples.length });
+            const spread = (zSamples[zSamples.length - 1] - zSamples[0]) / Math.max(1e-6, med);
+            emit({ ok: true, z: med, n: zSamples.length, spread });
             return;
           }
         }

@@ -391,19 +391,49 @@ function OT_layerKind(cl) {
       if (/^(Shape|Ellipse|Rectangle|Polygon)\b/i.test(dn)) hasShape = true;
     }
     if (hasShape) return 'graphic';
+    if (cl.projectItem && cl.projectItem.isSequence && cl.projectItem.isSequence()) return 'video';
     var mp = OT_innerSource(cl.projectItem, 0).toLowerCase();
-    if (/\.(png|jpe?g|gif|bmp|tiff?|psd|ai|eps|svg|webp|heic|tga)$/.test(mp)) return 'graphic';
-    if (/\.(mp4|mov|mxf|avi|m4v|mkv|webm|r3d|braw)$/.test(mp)) return 'video';
+    if (/\.(png|jpe?g|gif|bmp|tiff?|psd|ai|eps|svg|webp|heic|tga|exr|dpx)$/.test(mp)) return 'graphic';
+    if (/\.(mp4|mov|mxf|avi|m4v|mkv|webm|r3d|braw|mts|m2ts|wmv|mpg|mpeg|3gp|ts)$/.test(mp)) return 'video';
+    if (/Graphic/i.test(String(cl.name || ''))) return 'graphic';
   } catch (e2) {}
   return 'graphic';
 }
 
+function OT_extractXmpDim(meta, reW, reH) {
+  var mw = reW.exec(meta);
+  var mh = reH.exec(meta);
+  if (mw && mw[1] && mh && mh[1]) {
+    var w = parseInt(mw[1], 10);
+    var h = parseInt(mh[1], 10);
+    if (w > 4 && h > 4) return [w, h];
+  }
+  return null;
+}
+
 function OT_nativeSize(cl) {
   try {
-    if (cl.projectItem && cl.projectItem.getProjectMetadata) {
-      var meta = cl.projectItem.getProjectMetadata();
-      var m = /VideoInfo[^0-9]{0,120}([0-9]{2,5})\s*x\s*([0-9]{2,5})/.exec(meta);
-      if (m && m[1]) return [parseInt(m[1], 10), parseInt(m[2], 10)];
+    if (cl.projectItem) {
+      var metas = [];
+      if (cl.projectItem.getProjectMetadata) {
+        try { metas.push(String(cl.projectItem.getProjectMetadata() || '')); } catch (eM1) {}
+      }
+      if (cl.projectItem.getXMPMetadata) {
+        try { metas.push(String(cl.projectItem.getXMPMetadata() || '')); } catch (eM2) {}
+      }
+      for (var mi = 0; mi < metas.length; mi++) {
+        var meta = metas[mi];
+        if (!meta) continue;
+        var m = /VideoInfo[^0-9]{0,120}([0-9]{2,5})\s*x\s*([0-9]{2,5})/.exec(meta);
+        if (m && m[1]) return [parseInt(m[1], 10), parseInt(m[2], 10)];
+        var d = OT_extractXmpDim(meta, /tiff:ImageWidth[^>]*>([0-9]{2,5})</, /tiff:Image(?:Length|Height)[^>]*>([0-9]{2,5})</) ||
+          OT_extractXmpDim(meta, /tiff:ImageWidth=["']([0-9]{2,5})["']/, /tiff:Image(?:Length|Height)=["']([0-9]{2,5})["']/) ||
+          OT_extractXmpDim(meta, /exif:PixelXDimension[^>]*>([0-9]{2,5})</, /exif:PixelYDimension[^>]*>([0-9]{2,5})</) ||
+          OT_extractXmpDim(meta, /exif:PixelXDimension=["']([0-9]{2,5})["']/, /exif:PixelYDimension=["']([0-9]{2,5})["']/) ||
+          OT_extractXmpDim(meta, /stDim:w[^>]*>([0-9]{2,5})</, /stDim:h[^>]*>([0-9]{2,5})</) ||
+          OT_extractXmpDim(meta, /stDim:w=["']([0-9]{2,5})["']/, /stDim:h=["']([0-9]{2,5})["']/);
+        if (d) return d;
+      }
     }
   } catch (e) {}
   return [0, 0];
@@ -526,6 +556,7 @@ function OT_getLayerInfo(trackIdx, clipIdx) {
     name: cl.name,
     identity2D: OT_identity2D(ref.seq, cl),
     kind: OT_layerKind(cl),
+    mediaPath: OT_innerSource(cl.projectItem, 0),
     nw: ns[0],
     nh: ns[1],
     playhead: ref.seq.getPlayerPosition ? ref.seq.getPlayerPosition().seconds : 0,
@@ -940,7 +971,9 @@ function OT_applyPlane(payloadPath) {
     }
 
     var pixels = OT_cpUnits(main);
-    if (!(nw > 4 && nh > 4) && fresh && pixels) {
+    var cpUnkeyed = fresh;
+    if (!cpUnkeyed) { try { cpUnkeyed = !pUL.isTimeVarying(); } catch (eCpU) {} }
+    if (!(nw > 4 && nh > 4) && cpUnkeyed && pixels) {
       var uv = pUL.getValue(), rv = pLR.getValue();
       if (rv[0] - uv[0] > 4 && rv[1] - uv[1] > 4) {
         nw = rv[0] - uv[0];
@@ -969,7 +1002,7 @@ function OT_applyPlane(payloadPath) {
     function mapPx(xPx, yPx) {
       var lx = p.channels ? xPx : xPx - sw / 2 + nw / 2;
       var ly = p.channels ? yPx : yPx - sh / 2 + nh / 2;
-      return pixels ? [cl(lx, 14500), cl(ly, 14500)] : [cl(lx / nw, 14500 / nw), cl(ly / nh, 14500 / nh)];
+      return pixels ? [cl(lx, 10000), cl(ly, 10000)] : [cl(lx / nw, 10000 / nw), cl(ly / nh, 10000 / nh)];
     }
 
     if (p.c1) {
@@ -1190,9 +1223,11 @@ function OT_applyPoint(payloadPath) {
     var pixels = Math.abs(curPos[0]) > 2 || Math.abs(curPos[1]) > 2;
 
     if (p.anchor && anchorProp) {
+      var curAnc = anchorProp.getValue();
+      var ancPixels = Math.abs(curAnc[0]) > 2 || Math.abs(curAnc[1]) > 2;
       OT_clearPropKeys(
         anchorProp,
-        pixels ? [p.anchor[0], p.anchor[1]] : [p.anchor[0] / lw, p.anchor[1] / lh]
+        ancPixels ? [p.anchor[0], p.anchor[1]] : [p.anchor[0] / lw, p.anchor[1] / lh]
       );
     }
 
@@ -1302,18 +1337,15 @@ function OT_layerSnapshot(trackIdx, clipIdx, sec, outBase, mode) {
   try {
     var cl = tr[trackIdx].clips[clipIdx];
     var ph = seq.getPlayerPosition ? seq.getPlayerPosition() : null;
-    if (ph && !(ph.seconds >= cl.start.seconds && ph.seconds < cl.end.seconds)) {
-      oldPos = ph.ticks;
+    if (!ph || !(ph.seconds >= cl.start.seconds && ph.seconds < cl.end.seconds)) {
+      oldPos = ph ? ph.ticks : null;
       var mid = sec != null ? sec : (cl.start.seconds + cl.end.seconds) * 0.5;
+      if (mid < cl.start.seconds || mid >= cl.end.seconds) {
+        mid = (cl.start.seconds + cl.end.seconds) * 0.5;
+      }
       var pTime = new Time();
       pTime.seconds = mid;
       seq.setPlayerPosition(pTime.ticks);
-      moved = true;
-    } else if (sec != null && (!ph || Math.abs(ph.seconds - sec) > 0.04)) {
-      oldPos = ph ? ph.ticks : null;
-      var sTime = new Time();
-      sTime.seconds = sec;
-      seq.setPlayerPosition(sTime.ticks);
       moved = true;
     }
 
@@ -1332,7 +1364,7 @@ function OT_layerSnapshot(trackIdx, clipIdx, sec, outBase, mode) {
     app.enableQE();
     var qSeq = qe.project.getActiveSequence();
     if (!qSeq) return OT_res({ ok: false, error: 'QE sequence unavailable.' });
-    var tc = seq.CTI ? seq.CTI.timecode : qSeq.CTI.timecode;
+    var tc = (qSeq.CTI && qSeq.CTI.timecode) ? qSeq.CTI.timecode : (seq.CTI ? seq.CTI.timecode : '');
     var f = new File(outBase);
     if (f.parent && !f.parent.exists) f.parent.create();
     if (f.exists) f.remove();

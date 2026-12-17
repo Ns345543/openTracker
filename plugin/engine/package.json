@@ -1,6 +1,6 @@
 {
   "name": "opentracker-engine",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Offline computer vision and 3D SfM engine for openTracker",
   "dependencies": {

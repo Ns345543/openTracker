@@ -1223,4 +1223,318 @@ test('Tracker 2D E2E (Float32 Tether engine): smooth low-contrast zoom-in lock +
   }
 });
 
+test('Track 3D (Tether 3D parity): weighted plane fitting, targetAtDepth 35% preservation, horizon clipping & 3D text roll', () => {
+  const W = 960, H = 540, f = 800, cx = W / 2, cy = H / 2;
+  const nFrames = 24;
+  const cams = [];
+  for (let fr = 0; fr < nFrames; fr++) {
+    const t = fr / (nFrames - 1);
+    const R = linalg.expSO3([0.08 * t, 0.05 * fr, 0.25 * t]);
+    const C = [0.22 * fr, -0.3 * t, 0.38 * fr];
+    cams.push({ R, t: linalg.scale3(linalg.mat3Vec(R, C), -1) });
+  }
+
+  // Wall at z=12 (tighter grid) + 4 scattered outliers at z=17
+  const pts = [];
+  for (let i = 0; i < 30; i++) {
+    const x = -1.5 + (i % 6) * 0.55;
+    const y = -1.1 + Math.floor(i / 6) * 0.55;
+    pts.push({ id: i + 1, p: [x, y, 12.0], a: 0, b: nFrames - 1, err: 0.2 });
+  }
+  const outliers = [[-0.2, -0.1, 17.0], [0.3, 0.2, 16.5], [-0.4, 0.3, 18.0], [0.1, -0.3, 15.5]];
+  outliers.forEach((p, i) => pts.push({ id: 100 + i, p, a: 0, b: nFrames - 1, err: 0.3 }));
+  const solve = { ok: true, width: W, height: H, frames: nFrames, f, cx, cy, k1: 0, fps: 30, cams, points: pts };
+
+  // Collinear strip should report small ev[1]/ev[2]
+  const lineFit = attach.fitPlane([[0, 0, 10], [1, 0, 10], [2, 0, 10], [3, 0, 10]], [0, 0, 0]);
+  assert(lineFit.ev && lineFit.ev[1] < 0.001 * lineFit.ev[2], 'collinear points have degenerate eigenvalue ratio');
+
+  const clickPr = attach.projectCam(cams[0], [0, 0, 12.0], f, cx, cy, 0);
+  const planeTgt = attach.pickTarget(solve, clickPr.u, clickPr.v, 0);
+  assert.strictEqual(planeTgt.kind, 'plane');
+  assert(planeTgt.inliers >= 6, `expected >=6 tight wall inliers, got ${planeTgt.inliers}`);
+  approx(Math.abs(planeTgt.normal[2]), 1.0, 0.05, 'wall normal aligned with Z despite z=17 distractors');
+
+  const areaTgt = attach.pickTarget(solve, clickPr.u, clickPr.v, 0, { ptUse: 'area' });
+  assert.strictEqual(areaTgt.kind, 'plane');
+  assert(areaTgt.inliers >= 20, `expected >=20 area wall inliers excluding z=17 distractors, got ${areaTgt.inliers}`);
+
+  // targetAtDepth agrees within 35% -> preserves 3D plane + sets depthChecked
+  const kept = attach.targetAtDepth(solve, clickPr.u, clickPr.v, 0, 12.4, { prevTarget: planeTgt });
+  assert.strictEqual(kept.kind, 'plane', 'agreeing depth (<35%) preserves fitted 3D plane');
+  assert.strictEqual(kept.depthChecked, true, 'sets depthChecked=true');
+
+  // targetAtDepth disagrees >35% -> falls back to exact optical-flow depth target
+  const overridden = attach.targetAtDepth(solve, clickPr.u, clickPr.v, 0, 5.0, { prevTarget: planeTgt, depthMeasured: 5.0 });
+  assert.strictEqual(overridden.kind, 'point', 'disagreeing depth (>35%) switches to depth target');
+  approx(overridden.z, 5.0, 1e-6, 'updated depth z=5.0');
+
+  // 3D Horizon clipping + offscreen sweep when camera moves past box
+  const trWall = attach.buildTrack(planeTgt, solve, { size: 45, smooth: 0 });
+  assert(Array.isArray(trWall.Cc) && Array.isArray(trWall.C3) && trWall.C3.length === 4, 'buildTrack exposes 3D Cc and C3');
+  const pBox = logic.makePlaneKeysBox(trWall, solve, { seqW: 1920, seqH: 1080 });
+  assert.strictEqual(pBox.keys.length, nFrames);
+  assert(pBox.keys.every((k) => k.c.length === 8 && k.c.every(Number.isFinite)), 'all Corner Pin keys finite after clipping/sweep');
+
+  // 3D Text tracks camera roll (~0.25 rad = 14.3 deg)
+  const textRes = logic.makeTextKeys(trWall, solve, { seqW: 1920, seqH: 1080 });
+  assert(Math.abs(textRes.keys[nFrames - 1].rot) > 8, `text tracks 3D camera roll, got rot=${textRes.keys[nFrames - 1].rot}`);
+});
+
+test('sfm: 3-tier frame bridging recovers pose across sparse 3D track gap', () => {
+  const W = 960, H = 540, f = 800, cx = W / 2, cy = H / 2;
+  const nFrames = 26;
+  const worldPts = [];
+  for (let r = 0; r < 5; r++) {
+    for (let c = 0; c < 6; c++) {
+      worldPts.push([-3 + c * 1.2, -2 + r * 0.9, 10 + ((r + c) % 3) * 0.6]);
+    }
+  }
+  const trueCams = [];
+  for (let fr = 0; fr < nFrames; fr++) {
+    const t = fr / (nFrames - 1);
+    const R = linalg.expSO3([0.03 * Math.sin(t * Math.PI), 0.16 * t, 0.02 * t]);
+    const C = [2.2 * t, -0.25 * Math.sin(t * Math.PI), 0.9 * t];
+    trueCams.push({ R, t: linalg.scale3(linalg.mat3Vec(R, C), -1) });
+  }
+  // Full tracks plus short gap tracks around frames 10..20
+  const tracks = worldPts.map((X, idx) => {
+    const start = idx >= 22 ? 8 : 0;
+    const end = idx >= 22 ? nFrames - 1 : (idx >= 18 ? 14 : nFrames - 1);
+    const len = end - start + 1;
+    const pts = new Float32Array(len * 2);
+    for (let k = 0; k < len; k++) {
+      const pr = projectPoint(trueCams[start + k], X, f, cx, cy, 0);
+      pts[k * 2] = pr.u;
+      pts[k * 2 + 1] = pr.v;
+    }
+    return { id: idx + 1, start, len, pts };
+  });
+
+  const solve = solveFast(tracks, W, H, { frames: nFrames, fov: 60 });
+  assert.strictEqual(solve.ok, true);
+  assert.strictEqual(solve.cams.filter(Boolean).length, nFrames, 'all 26 frames registered');
+  assert(solve.stats.rms < 0.75, `expected rms < 0.75 px, got ${solve.stats.rms}`);
+});
+
+test('host.jsx: OT_nativeSize XMP image tags, OT_layerKind nested seq, and OT_listLayers overlap detection', () => {
+  const jsxCode = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'host', 'host.jsx'), 'utf8');
+  const sandbox = { app: { version: '24.0.0', project: null } };
+  vm.runInNewContext(jsxCode, sandbox);
+
+  const bgClip = {
+    nodeId: 'bg-0',
+    name: 'BG.mp4',
+    start: { seconds: 2.0 },
+    end: { seconds: 10.0 },
+    inPoint: { seconds: 0 },
+    components: { numItems: 0 },
+    projectItem: { getMediaPath: () => 'C:\\media\\BG.mp4', getProjectMetadata: () => '<VideoInfo>1920 x 1080</VideoInfo>' },
+  };
+  const jpgPhoto = {
+    nodeId: 'ph-1',
+    name: 'poster.jpg',
+    start: { seconds: 3.0 },
+    end: { seconds: 8.0 },
+    inPoint: { seconds: 0 },
+    components: { numItems: 0 },
+    projectItem: {
+      getMediaPath: () => 'C:\\media\\poster.jpg',
+      getProjectMetadata: () => '<tiff:ImageWidth>4000</tiff:ImageWidth><tiff:ImageLength>3000</tiff:ImageLength>',
+    },
+  };
+  const exifPng = {
+    components: { numItems: 0 },
+    projectItem: {
+      getMediaPath: () => 'C:\\media\\badge.png',
+      getProjectMetadata: () => '<exif:PixelXDimension>1200</exif:PixelXDimension><exif:PixelYDimension>800</exif:PixelYDimension>',
+    },
+  };
+  const stDimClip = {
+    components: { numItems: 0 },
+    projectItem: {
+      getMediaPath: () => 'C:\\media\\sticker.webp',
+      getProjectMetadata: () => '<stDim:w>640</stDim:w><stDim:h>480</stDim:h>',
+    },
+  };
+  const nestSeq = {
+    name: 'Nested Comp',
+    components: { numItems: 0 },
+    projectItem: { isSequence: () => true, getMediaPath: () => '' },
+  };
+
+  assert.deepStrictEqual(Array.from(sandbox.OT_nativeSize(jpgPhoto)), [4000, 3000]);
+  assert.deepStrictEqual(Array.from(sandbox.OT_nativeSize(exifPng)), [1200, 800]);
+  assert.deepStrictEqual(Array.from(sandbox.OT_nativeSize(stDimClip)), [640, 480]);
+  assert.strictEqual(sandbox.OT_layerKind(jpgPhoto), 'graphic');
+  assert.strictEqual(sandbox.OT_layerKind(nestSeq), 'video');
+
+  sandbox.app.project = {
+    activeSequence: {
+      timebase: String(254016000000 / 30),
+      frameSizeHorizontal: 1920,
+      frameSizeVertical: 1080,
+      videoTracks: {
+        numTracks: 2,
+        0: { clips: { numItems: 1, 0: bgClip } },
+        1: { clips: { numItems: 1, 0: jpgPhoto } },
+      },
+    },
+  };
+
+  const listed = JSON.parse(sandbox.OT_listLayers(0, 0));
+  assert.strictEqual(listed.ok, true);
+  assert.strictEqual(listed.layers.length, 1);
+  assert.strictEqual(listed.layers[0].name, 'poster.jpg');
+  assert.strictEqual(listed.layers[0].above, true);
+});
+
+test('logic.js: makePointKeysBox & makeTextKeys inverse-transform scaled/offset content via motion into anchor', () => {
+  const solve = {
+    ok: true,
+    width: 1920,
+    height: 1080,
+    frames: 3,
+    f: 1200,
+    cx: 960,
+    cy: 540,
+    fps: 30,
+  };
+  const tr = {
+    refFrame: 0,
+    frames: [
+      { frame: 0, valid: true, cx: 1400, cy: 400, scale: 100, rot: 0, corners: [[1300, 350, 10], [1500, 350, 10], [1500, 450, 10], [1300, 450, 10]] },
+      { frame: 1, valid: true, cx: 1420, cy: 410, scale: 105, rot: 5, corners: [[1315, 358, 10], [1525, 368, 10], [1515, 468, 10], [1305, 458, 10]] },
+      { frame: 2, valid: true, cx: 1440, cy: 420, scale: 110, rot: 10, corners: [[1330, 366, 10], [1550, 386, 10], [1530, 486, 10], [1310, 466, 10]] },
+    ],
+  };
+
+  // Text layer scaled 50% and positioned at [1100, 500]; rendered text sits centered at [1100 + 25, 500 - 50] = [1125, 450], width 100px
+  // Unscaled content width = 200px; box width = 200px -> scale should stay 100%; anchor = [960 + 50, 540 - 100] = [1010, 440]
+  const res = logic.makePointKeysBox(tr, solve, {
+    seqW: 1920,
+    seqH: 1080,
+    content: [1075, 420, 1175, 480],
+    motion: { pos: [1100, 500], scale: 50, rot: 0, anchor: [960, 540] },
+  });
+  approx(res.anchor[0], 1010, 1e-4, 'inverse motion x restores local text anchor');
+  approx(res.anchor[1], 440, 1e-4, 'inverse motion y restores local text anchor');
+  approx(res.keys[0].scale, 100, 1e-4, 'scale uses unscaled layer width instead of scaled width');
+  approx(res.keys[0].pos[0], 1400, 1e-4);
+  approx(res.keys[0].pos[1], 400, 1e-4);
+});
+
+test('Track 3D UI: 9:16 portrait canvas sizing & responsive CSS avoid wide stretching', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'css', 'style.css'), 'utf8');
+  const panelSrc = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'js', 'panel.js'), 'utf8');
+  const videoSrc = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'engine', 'video.js'), 'utf8');
+  assert(!/\.view-canvas-box\s*\{[^}]*aspect-ratio\s*:\s*16\s*\/\s*9/i.test(css), '.view-canvas-box must not force 16/9');
+  assert(/#view\.is-portrait/.test(css), 'style.css has #view.is-portrait height rule');
+  assert(/canvas\.style\.aspectRatio\s*=\s*`\$\{sw\}\s*\/\s*\$\{sh\}`/.test(panelSrc), 'enterPlaceScreen sets canvas aspect ratio from solve');
+  assert(/swapAxes\s*=\s*Math\.round\(rotDeg\)\s*%\s*180\s*===\s*90/.test(videoSrc), 'probeSize respects 90-degree rotation metadata');
+});
+
+test('logic.js & host.jsx: 1-stage sub-content homography avoids Stage-1 buffer blowup & stays well under 30000px', () => {
+  const solve = { ok: true, width: 540, height: 960, frames: 3, f: 900, cx: 270, cy: 480, fps: 30 };
+  const tr = {
+    refFrame: 0,
+    frames: [
+      { frame: 0, valid: true, cx: 270, cy: 480, corners: [[180, 400, 10], [360, 400, 10], [360, 560, 10], [180, 560, 10]] },
+      { frame: 1, valid: true, cx: 280, cy: 490, corners: [[190, 410, 10], [370, 410, 10], [370, 570, 10], [190, 570, 10]] },
+      { frame: 2, valid: true, cx: 290, cy: 500, corners: [[200, 420, 10], [380, 420, 10], [380, 580, 10], [200, 580, 10]] },
+    ],
+  };
+
+  // Sub-region [440..640, 860..1060] inside a 1080x1920 9:16 layer -> should resolve in 1 stage (c1 === null) without blowing up to >20000px
+  const res = logic.makePlaneKeysBox(tr, solve, {
+    seqW: 1080,
+    seqH: 1920,
+    nw: 1080,
+    nh: 1920,
+    content: [440, 860, 640, 1060],
+  });
+  assert.strictEqual(res.c1, null, 'sub-content within bounds uses 1-stage Corner Pin');
+  assert(res.keys.every((k) => {
+    const xs = [k.c[0], k.c[2], k.c[4], k.c[6]];
+    const ys = [k.c[1], k.c[3], k.c[5], k.c[7]];
+    return Math.max(...xs) - Math.min(...xs) < 15000 && Math.max(...ys) - Math.min(...ys) < 15000;
+  }), 'Corner Pin buffer span remains well under Premiere 30000px limit');
+
+  // Verify H mapping: sub-box [440, 860] -> target corner [360, 800] (frame 0 corners * 2x)
+  const k0 = res.keys[0].c;
+  const H = logic.homography(
+    [[0, 0], [1080, 0], [1080, 1920], [0, 1920]],
+    [[k0[0], k0[1]], [k0[2], k0[3]], [k0[4], k0[5]], [k0[6], k0[7]]]
+  );
+  const pTL = logic.hApply(H, 440, 860);
+  const pBR = logic.hApply(H, 640, 1060);
+  approx(pTL[0], 360, 1e-3);
+  approx(pTL[1], 800, 1e-3);
+  approx(pBR[0], 720, 1e-3);
+  approx(pBR[1], 1120, 1e-3);
+
+  // XMP fallback when getProjectMetadata is empty
+  const jsxCode = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'host', 'host.jsx'), 'utf8');
+  const sandbox = { app: { version: '24.0.0', project: null } };
+  vm.runInNewContext(jsxCode, sandbox);
+  const xmpOnlyClip = {
+    components: { numItems: 0 },
+    projectItem: {
+      getProjectMetadata: () => '<xmp/>',
+      getXMPMetadata: () => '<exif:PixelXDimension>2160</exif:PixelXDimension><exif:PixelYDimension>3840</exif:PixelYDimension>',
+    },
+  };
+  assert.deepStrictEqual(Array.from(sandbox.OT_nativeSize(xmpOnlyClip)), [2160, 3840]);
+});
+
+test('Track 3D UI: targets can be removed, use compact pills, and cancel button matches monochrome theme', () => {
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'index.html'), 'utf8');
+  const panelSrc = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'js', 'panel.js'), 'utf8');
+  const studio3 = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'css', 'studio3.css'), 'utf8');
+  assert(/function removeTargetSlot\(idx\)/.test(panelSrc), 'removeTargetSlot exists');
+  assert(/className\s*=\s*'ttab-x'/.test(panelSrc), 'target tabs render inline remove button when multiple exist');
+  assert(/#app #targetsBar \.ttab\s*\{[^}]*height:\s*22px/i.test(studio3), 'target pills sized compactly (22px)');
+  assert(/id="btnCancelWork"\s+class="lg-btn-secondary"/.test(htmlSrc), 'Track 3D cancel button uses monochrome secondary style');
+  assert(/function cancelAnalysis\(\)/.test(panelSrc) && /btnCancelWork.*onclick\s*=\s*cancelAnalysis/.test(panelSrc), 'cancelAnalysis wired to btnCancelWork');
+});
+
+test('attach & Track 3D UI: moveBasis matches nudge translation even when rotated & hitTest uses shaft distance + axis cursor', () => {
+  const solve = {
+    ok: true,
+    width: 640,
+    height: 360,
+    frames: 2,
+    f: 600,
+    cx: 320,
+    cy: 180,
+    cams: [
+      { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0, 0, 0] },
+      { R: [1, 0, 0, 0, 1, 0, 0, 0, 1], t: [0.1, 0, 0] },
+    ],
+  };
+  const tgt = {
+    kind: 'plane',
+    refFrame: 0,
+    origin: [0, 0, 10],
+    u: [1, 0, 0],
+    v: [0, 1, 0],
+    normal: [0, 0, -1],
+    z: 10,
+  };
+  const tr0 = attach.buildTrack(tgt, solve, { dx: 0, dy: 0, dz: 0, rx: 25, ry: -20, spin: 45 });
+  const trY = attach.buildTrack(tgt, solve, { dx: 0, dy: 1.5, dz: 0, rx: 25, ry: -20, spin: 45 });
+  const step = [
+    trY.worldOrigin[0] - tr0.worldOrigin[0],
+    trY.worldOrigin[1] - tr0.worldOrigin[1],
+    trY.worldOrigin[2] - tr0.worldOrigin[2],
+  ];
+  approx(step[0], tr0.moveBasis.v[0] * 1.5, 1e-6, 'dy shift follows moveBasis.v X');
+  approx(step[1], tr0.moveBasis.v[1] * 1.5, 1e-6, 'dy shift follows moveBasis.v Y');
+  approx(step[2], tr0.moveBasis.v[2] * 1.5, 1e-6, 'dy shift follows moveBasis.v Z');
+
+  const panelSrc = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'js', 'panel.js'), 'utf8');
+  assert(/function distToSeg2D/.test(panelSrc) && /function makeAxisCursor/.test(panelSrc), 'shaft hit detection & custom axis cursor present');
+  assert(/planeInv/.test(panelSrc), 'free/move box drag uses 3D surface Jacobian');
+});
+
 console.log(`\nTotal passed: ${passed}`);

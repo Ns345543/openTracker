@@ -36,9 +36,13 @@ try {
   }
   Get-ChildItem -LiteralPath $root -Recurse -File | Sort-Object FullName | ForEach-Object {
     $relative = $_.FullName.Substring($root.Length + 1).Replace('\', '/')
-    if ($relative -ne 'mimetype') {
-      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $relative, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
-    }
+    if ($relative -eq 'mimetype') { return }
+    if ($relative -match '^engine/node_modules/' -and (
+      $relative -match '/(src|types)/' -or
+      $relative -match '\.(ts|map|md)$' -or
+      $_.Name -eq 'package-lock.json'
+    )) { return }
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $relative, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
   }
 } finally { $archive.Dispose() }
 Write-Host "Built UCF/ZXP archive: $output"

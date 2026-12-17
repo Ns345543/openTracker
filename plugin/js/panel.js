@@ -163,6 +163,9 @@
     hoverTarget: null,
     thumbKey: null,
     thumbDir: null,
+    solveCache: {},
+    solveCacheKey: null,
+    forceRetrack: false,
   };
 
   function layerKey(l) {
@@ -331,23 +334,60 @@
     $('standOnFloor').checked = !!slot.stand;
   }
 
+  function removeTargetSlot(idx) {
+    if (state.tracks.length <= 1 || idx < 0 || idx >= state.tracks.length) return;
+    const remapStack = (stack) =>
+      stack.filter((it) => it.k !== 'sel' || it.slotIdx !== idx).map((it) =>
+        it.k === 'sel' && it.slotIdx > idx ? { ...it, slotIdx: it.slotIdx - 1 } : it
+      );
+    state.undo = remapStack(state.undo);
+    state.redo = remapStack(state.redo);
+    state.tracks.splice(idx, 1);
+    state.tracks.forEach((tr, i) => {
+      tr.name = `Target ${i + 1}`;
+    });
+    if (state.active === idx) state.active = Math.min(idx, state.tracks.length - 1);
+    else if (state.active > idx) state.active -= 1;
+    state.poly = null;
+    state.pickedPts = [];
+    selectTargetSlot(state.active);
+  }
+
   function renderTargetsBar() {
     const bar = $('targetsBar');
     if (!bar) return;
     bar.innerHTML = '';
+    const canRemove = state.tracks.length > 1;
     state.tracks.forEach((tr, idx) => {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ttab' + (idx === state.active ? ' active' : '') + (tr.attached ? ' attached' : '');
-      btn.textContent = tr.name;
+      const lbl = document.createElement('span');
+      lbl.className = 'ttab-lbl';
+      lbl.textContent = tr.name;
+      btn.appendChild(lbl);
+      if (canRemove) {
+        const rm = document.createElement('span');
+        rm.className = 'ttab-x';
+        rm.setAttribute('role', 'button');
+        rm.setAttribute('aria-label', `Remove ${tr.name}`);
+        rm.title = `Remove ${tr.name}`;
+        rm.textContent = '×';
+        rm.onclick = (e) => {
+          e.stopPropagation();
+          removeTargetSlot(idx);
+        };
+        btn.appendChild(rm);
+      }
       btn.onclick = () => selectTargetSlot(idx);
       bar.appendChild(btn);
     });
     if (state.tracks.length < 6) {
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
-      addBtn.className = 'ttab';
+      addBtn.className = 'ttab ttab-add';
       addBtn.textContent = '+ Target';
+      addBtn.title = 'Add target';
       addBtn.onclick = () => {
         state.tracks.push(newTargetSlot(state.tracks.length));
         selectTargetSlot(state.tracks.length - 1);
@@ -403,7 +443,13 @@
     const txt = $('stSurfaceTxt');
     if (txt) {
       if (slot.target.kind === 'plane') {
-        txt.textContent = `3D Plane (${slot.target.inliers || 0} pts)`;
+        if (slot.target.depthChecked) {
+          txt.textContent = `3D Plane (${slot.target.inliers || 0} pts · depth verified)`;
+        } else if (slot.target.weak) {
+          txt.textContent = `3D Plane (${slot.target.inliers || 0} pts · checking depth)`;
+        } else {
+          txt.textContent = `3D Plane (${slot.target.inliers || 0} pts)`;
+        }
       } else if (slot.target.depthMeasured) {
         txt.textContent = 'Placed (depth measured)';
       } else {
@@ -441,13 +487,19 @@
         selState.click[1],
         selState.refFrame,
         selState.z,
-        { kind: 'point', method: 'auto', depthMeasured: true }
+        {
+          kind: 'point',
+          method: 'auto',
+          depthMeasured: selState.z,
+          prevTarget: selState.baseTarget || null,
+        }
       );
     } else if (selState.click) {
       tgt = OtAttach.pickTarget(state.solve, selState.click[0], selState.click[1], selState.refFrame, {
         method: selState.method,
         ptUse: state.ptUse,
       });
+      if (tgt) selState.baseTarget = tgt;
     }
 
     if (!tgt && selState.method === 'poly') {
@@ -463,7 +515,13 @@
 
     slot.target = tgt;
     rebuildTrack(pushUndo, true);
-    if (selState.method === 'auto' && tgt && tgt.kind !== 'plane' && !selState.z && !selState.zTried) {
+    if (
+      selState.method === 'auto' &&
+      tgt &&
+      (tgt.kind !== 'plane' || tgt.weak) &&
+      !selState.z &&
+      !selState.zTried
+    ) {
       measureDepthAtClick(selState);
     }
   }
@@ -561,6 +619,34 @@
     ) +
     '") 12 12, grab';
 
+  const axisCursorCache = new Map();
+  function makeAxisCursor(axis, dx, dy) {
+    const deg = Math.round(((Math.atan2(dy, dx) * 180) / Math.PI) / 5) * 5;
+    const key = `${axis}:${deg}`;
+    if (axisCursorCache.has(key)) return axisCursorCache.get(key);
+    const color = axis === 'x' ? '#f87171' : axis === 'y' ? '#4ade80' : '#60a5fa';
+    const cur =
+      'url("data:image/svg+xml;utf8,' +
+      encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">' +
+        `<g transform="rotate(${deg} 12 12)">` +
+        '<path d="M5 12H19M7 9L4 12L7 15M17 9L20 12L17 15" stroke="#07080c" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>' +
+        `<path d="M5 12H19M7 9L4 12L7 15M17 9L20 12L17 15" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>` +
+        '</g></svg>'
+      ) +
+      '") 12 12, grab';
+    axisCursorCache.set(key, cur);
+    return cur;
+  }
+
+  function distToSeg2D(px, py, ax, ay, bx, by) {
+    const vx = bx - ax, vy = by - ay;
+    const l2 = vx * vx + vy * vy;
+    if (l2 < 1e-6) return Math.hypot(px - ax, py - ay);
+    const t = Math.max(0, Math.min(1, ((px - ax) * vx + (py - ay) * vy) / l2));
+    return Math.hypot(px - (ax + t * vx), py - (ay + t * vy));
+  }
+
   function angleResizeCursor(dx, dy) {
     const a = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 180;
     if (a < 22.5 || a >= 157.5) return 'ew-resize';
@@ -600,21 +686,24 @@
         return;
       }
       if (active.mode === 'axis' && active.dir2d) {
-        canvas.style.cursor = angleResizeCursor(active.dir2d[0], active.dir2d[1]);
+        canvas.style.cursor = state.drag ? 'grabbing' : makeAxisCursor(active.axis || 'x', active.dir2d[0], active.dir2d[1]);
         return;
       }
       if (active.mode === 'move' || active.mode === 'freePlane') {
-        canvas.style.cursor = 'move';
+        canvas.style.cursor = state.drag ? 'grabbing' : 'move';
         return;
       }
     }
-    canvas.style.cursor = state.ignMode || state.method === 'poly' ? 'crosshair' : 'default';
+    canvas.style.cursor = state.ignMode || state.method === 'poly' || !activeSlot().track ? 'crosshair' : 'default';
   }
 
   function surfaceHintDefault() {
     const slot = activeSlot();
     if (!slot.target) return 'Click anywhere on shot to place target';
-    if (slot.target.kind === 'plane') return `3D Plane (${slot.target.inliers || 0} pts)`;
+    if (slot.target.kind === 'plane') {
+      if (slot.target.depthChecked) return `3D Plane (${slot.target.inliers || 0} pts · depth verified)`;
+      return `3D Plane (${slot.target.inliers || 0} pts)`;
+    }
     return slot.target.depthMeasured ? 'Placed (depth measured)' : 'Depth target placed';
   }
 
@@ -625,6 +714,7 @@
     if (!fr || fr.cx == null) return null;
     const canvas = $('view');
     const r = canvas.getBoundingClientRect();
+    const pxScale = canvas.width / Math.max(1, r.width);
     const mx = ((clientX - r.left) / Math.max(1, r.width)) * canvas.width;
     const my = ((clientY - r.top) / Math.max(1, r.height)) * canvas.height;
     const cPt = solveToCanvasCoords(fr.cx, fr.cy);
@@ -636,7 +726,7 @@
       cornerQuad = fr.corners.map((c) => solveToCanvasCoords(c[0], c[1]));
       for (let ci = 0; ci < 4; ci++) {
         const kPt = cornerQuad[ci];
-        if (Math.hypot(mx - kPt[0], my - kPt[1]) < 14) {
+        if (Math.hypot(mx - kPt[0], my - kPt[1]) < 15 * pxScale) {
           return { mode: 'corner', idx: ci, cPt, cornerPt: kPt };
         }
       }
@@ -651,36 +741,63 @@
         { rotIdx: 1, vecA: b.u, vecB: b.n, label: 'Tilt Y' },
         { rotIdx: 2, vecA: b.u, vecB: b.v, label: 'Spin Z' },
       ];
+      let bestRing = null;
+      let bestD = 10 * pxScale;
       for (const rg of rings) {
         const poly = ringPoints2D(slot.track.worldOrigin, rg.vecA, rg.vecB, gR, cam);
         for (let i = 0; i < poly.length; i++) {
-          if (Math.hypot(mx - poly[i][0], my - poly[i][1]) < 11) {
-            return { mode: 'rotRing', rotIdx: rg.rotIdx, label: rg.label, cPt };
+          const p0 = poly[i];
+          const p1 = poly[(i + 1) % poly.length];
+          const d = distToSeg2D(mx, my, p0[0], p0[1], p1[0], p1[1]);
+          if (d < bestD) {
+            bestD = d;
+            bestRing = { mode: 'rotRing', rotIdx: rg.rotIdx, label: rg.label, cPt, tan2d: [p1[0] - p0[0], p1[1] - p0[1]] };
           }
         }
       }
+      if (bestRing) return bestRing;
     } else if (state.gizmo === 'move' && cam) {
+      const mb = slot.track.moveBasis || slot.track.basis;
+      const distCen = Math.hypot(mx - cPt[0], my - cPt[1]);
+      if (distCen < 12 * pxScale) {
+        return { mode: 'move', cPt };
+      }
+      const axisLen = gR * 1.15;
       const axes = [
-        { axis: 'x', vec: slot.track.basis.u },
-        { axis: 'y', vec: slot.track.basis.v },
-        { axis: 'z', vec: slot.track.basis.n },
+        { axis: 'x', vec: mb.u },
+        { axis: 'y', vec: mb.v },
+        { axis: 'z', vec: mb.n },
       ];
+      let bestAxis = null;
+      let bestD = 12 * pxScale;
       for (const a of axes) {
         const tipW = [
-          slot.track.worldOrigin[0] + a.vec[0] * gR,
-          slot.track.worldOrigin[1] + a.vec[1] * gR,
-          slot.track.worldOrigin[2] + a.vec[2] * gR,
+          slot.track.worldOrigin[0] + a.vec[0] * axisLen,
+          slot.track.worldOrigin[1] + a.vec[1] * axisLen,
+          slot.track.worldOrigin[2] + a.vec[2] * axisLen,
         ];
         const pr = OtAttach.projectCam(cam, tipW, state.solve.f, state.solve.cx, state.solve.cy, state.solve.k1 || 0);
         if (!pr) continue;
         const tPt = solveToCanvasCoords(pr.u, pr.v);
-        if (Math.hypot(mx - tPt[0], my - tPt[1]) < 16) {
-          return { mode: 'axis', axis: a.axis, dir2d: [tPt[0] - cPt[0], tPt[1] - cPt[1]] };
+        const dir2d = [tPt[0] - cPt[0], tPt[1] - cPt[1]];
+        const dirLen = Math.hypot(dir2d[0], dir2d[1]);
+        const dTip = Math.hypot(mx - tPt[0], my - tPt[1]);
+        const dSeg = distToSeg2D(mx, my, cPt[0], cPt[1], tPt[0], tPt[1]);
+        const d = Math.min(dTip * 0.75, dSeg);
+        if (d < bestD) {
+          bestD = d;
+          bestAxis = {
+            mode: 'axis',
+            axis: a.axis,
+            dir2d,
+            worldPerPx: axisLen / Math.max(8, dirLen),
+          };
         }
       }
+      if (bestAxis) return bestAxis;
     }
 
-    if (Math.hypot(mx - cPt[0], my - cPt[1]) < 20) {
+    if (Math.hypot(mx - cPt[0], my - cPt[1]) < 18 * pxScale) {
       return { mode: state.gizmo === 'free' ? 'freePlane' : 'move', cPt };
     }
     if (cornerQuad && (state.gizmo === 'free' || state.gizmo === 'move') && pointInQuad2D(mx, my, cornerQuad)) {
@@ -904,13 +1021,13 @@
                 ctx.fill();
               }
             });
-          } else {
-            const scaleMul = state.gizmo === 'free' ? 0.52 : 1.0;
-            const len = gR * scaleMul;
+          } else if (state.gizmo === 'move') {
+            const mb = tr.track.moveBasis || tr.track.basis;
+            const len = gR * 1.15;
             [
-              { vec: tr.track.basis.u, color: '#f87171', label: 'X', ax: 'x' },
-              { vec: tr.track.basis.v, color: '#4ade80', label: 'Y', ax: 'y' },
-              { vec: tr.track.basis.n, color: '#60a5fa', label: 'Z', ax: 'z' },
+              { vec: mb.u, color: '#f87171', label: 'X', ax: 'x' },
+              { vec: mb.v, color: '#4ade80', label: 'Y', ax: 'y' },
+              { vec: mb.n, color: '#60a5fa', label: 'Z', ax: 'z' },
             ].forEach((a) => {
               const tipW = [
                 tr.track.worldOrigin[0] + a.vec[0] * len,
@@ -921,27 +1038,35 @@
               if (!pr) return;
               const tx = pr.u * sx, ty = pr.v * sy;
               const isHov = hov && hov.mode === 'axis' && hov.axis === a.ax;
-              ctx.strokeStyle = isHov ? '#fde047' : a.color;
-              ctx.fillStyle = isHov ? '#fde047' : a.color;
-              ctx.lineWidth = (isHov ? 3.4 : (state.gizmo === 'free' ? 1.6 : 2.2)) / state.zoom;
+              const col = isHov ? '#fde047' : a.color;
+              ctx.strokeStyle = col;
+              ctx.fillStyle = col;
+              ctx.lineWidth = (isHov ? 4.2 : 2.6) / state.zoom;
               ctx.beginPath();
               ctx.moveTo(cx, cy);
               ctx.lineTo(tx, ty);
               ctx.stroke();
 
               const ang = Math.atan2(ty - cy, tx - cx);
-              const ah = (isHov ? 8.5 : (state.gizmo === 'free' ? 5 : 7)) / state.zoom;
+              const ah = (isHov ? 10.5 : 8.5) / state.zoom;
+              const tipX = tx + Math.cos(ang) * (ah * 0.35);
+              const tipY = ty + Math.sin(ang) * (ah * 0.35);
               ctx.beginPath();
-              ctx.moveTo(tx, ty);
-              ctx.lineTo(tx - ah * Math.cos(ang - 0.45), ty - ah * Math.sin(ang - 0.45));
-              ctx.lineTo(tx - ah * Math.cos(ang + 0.45), ty - ah * Math.sin(ang + 0.45));
+              ctx.moveTo(tipX, tipY);
+              ctx.lineTo(tipX - ah * Math.cos(ang - 0.48), tipY - ah * Math.sin(ang - 0.48));
+              ctx.lineTo(tipX - ah * Math.cos(ang + 0.48), tipY - ah * Math.sin(ang + 0.48));
               ctx.closePath();
               ctx.fill();
 
-              if (state.gizmo === 'move') {
-                ctx.font = `bold ${Math.max(9, Math.round(11 / state.zoom))}px sans-serif`;
-                ctx.fillText(a.label, tx + 5 / state.zoom, ty + 3 / state.zoom);
-              }
+              const lx = tipX + Math.cos(ang) * (10 / state.zoom);
+              const ly = tipY + Math.sin(ang) * (10 / state.zoom);
+              ctx.font = `bold ${Math.max(10, Math.round(11 / state.zoom))}px sans-serif`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.strokeStyle = 'rgba(7, 8, 12, 0.85)';
+              ctx.lineWidth = 3 / state.zoom;
+              ctx.strokeText(a.label, lx, ly);
+              ctx.fillText(a.label, lx, ly);
             });
           }
 
@@ -995,45 +1120,121 @@
     try {
       const res = await evalHost(`OT_listLayers(${state.bg.track}, ${state.bg.clip})`, 8000);
       if (res && res.ok) {
-        state.layers = (res.layers || []).sort((a, b) => b.track - a.track || a.startSec - b.startSec);
-        if (!state.layer) {
-          const above = state.layers.filter((l) => l.above);
-          if (above.length) await chooseLayer(above[0]);
+        const nextLayers = (res.layers || []).sort((a, b) => b.track - a.track || a.startSec - b.startSec);
+        const prevSig = state.layers.map((l) => `${layerKey(l)}:${l.track}:${l.clip}`).join('|');
+        const nextSig = nextLayers.map((l) => `${layerKey(l)}:${l.track}:${l.clip}`).join('|');
+        const prevCurKey = layerKey(state.layer);
+        state.layers = nextLayers;
+
+        let autoChosen = false;
+        if (state.layer) {
+          const matched = nextLayers.find((l) => layerKey(l) === prevCurKey);
+          if (matched) {
+            if (state.layer.nw) matched.nw = state.layer.nw;
+            if (state.layer.nh) matched.nh = state.layer.nh;
+            if (state.layer.info) matched.info = state.layer.info;
+            state.layer = matched;
+            activeSlot().layer = matched;
+          } else {
+            state.layer = null;
+            activeSlot().layer = null;
+          }
         }
-        renderLayerSelector();
-        updateButtons();
+        if (!state.layer) {
+          const above = nextLayers.filter((l) => l.above);
+          if (above.length) {
+            await chooseLayer(above[0]);
+            autoChosen = true;
+          }
+        }
+        if (!autoChosen && (prevSig !== nextSig || prevCurKey !== layerKey(state.layer))) {
+          renderLayerSelector();
+          updateButtons();
+        }
       }
     } catch (e) {
       log(`layers: ${e.message}`);
     }
   }
 
+  const mediaDimCache = new Map();
+  function loadMediaImageSize(mediaPath) {
+    if (!mediaPath || !fs || !fs.existsSync(mediaPath)) return Promise.resolve(null);
+    if (!/\.(png|jpe?g|gif|bmp|webp)$/i.test(mediaPath)) return Promise.resolve(null);
+    if (mediaDimCache.has(mediaPath)) return Promise.resolve(mediaDimCache.get(mediaPath));
+    return new Promise((resolve) => {
+      const im = new Image();
+      im.onload = () => {
+        const dims = im.naturalWidth > 4 && im.naturalHeight > 4 ? [im.naturalWidth, im.naturalHeight] : null;
+        if (dims) mediaDimCache.set(mediaPath, dims);
+        resolve(dims);
+      };
+      im.onerror = () => resolve(null);
+      im.src = 'file://' + encodeURI(mediaPath.replace(/\\/g, '/'));
+    });
+  }
+
   async function chooseLayer(layer) {
+    const prevKey = layerKey(state.layer);
+    const nextKey = layerKey(layer);
     state.layer = layer || null;
     activeSlot().layer = state.layer;
     if (!layer) {
+      renderLayerSelector();
       updateButtons();
       return;
     }
+    if (nextKey !== prevKey) activeSlot().kindAuto = true;
     try {
       const info = await evalHost(`OT_getLayerInfo(${layer.track}, ${layer.clip})`, 8000);
       if (info && info.ok) {
+        if (!(info.nw > 4 && info.nh > 4) && info.mediaPath) {
+          const dims = await loadMediaImageSize(info.mediaPath);
+          if (dims) { info.nw = dims[0]; info.nh = dims[1]; }
+        }
         layer.nw = info.nw;
         layer.nh = info.nh;
         layer.info = info;
-        document.querySelectorAll('#kindSeg .seg').forEach((b) => {
-          b.classList.toggle('active', b.dataset.k === ((window.otPreferences.get('kindSeg') || info.kind) === 'text' ? 'text' : 'graphic'));
-        });
-        document.querySelectorAll('#modeSeg .seg').forEach((b) => {
-          const preferredMode = window.otPreferences.get('modeSeg');
-          b.classList.toggle('active', b.dataset.mode === (preferredMode || (info.kind === 'text' ? 'stick' : 'plane')));
-        });
+        if (activeSlot().kindAuto !== false) {
+          const detectedKind = info.kind === 'text' ? 'text' : 'graphic';
+          const detectedMode = info.kind === 'text' ? 'stick' : 'plane';
+          document.querySelectorAll('#kindSeg .seg').forEach((b) => {
+            b.classList.toggle('active', b.dataset.k === detectedKind);
+          });
+          document.querySelectorAll('#modeSeg .seg').forEach((b) => {
+            b.classList.toggle('active', b.dataset.mode === detectedMode);
+          });
+        }
         if (activeSlot().target) rebuildTrack(false, false);
       }
     } catch (e) {
       log(`layer info: ${e.message}`);
     }
     renderLayerSelector();
+    updateButtons();
+  }
+
+  function cancelAnalysis() {
+    const child = state.child;
+    const wasResolving = !!state.resolving;
+    const wasRetrack = !!state.retrack;
+    state.child = null;
+    state.busy = false;
+    state.resolving = false;
+    state.retrack = null;
+    if (child) {
+      try { child.kill('SIGTERM'); } catch (_) {}
+      if (process.platform === 'win32' && child.pid) {
+        try { cp.execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {}); } catch (_) {}
+      }
+    }
+    log('3D camera tracking cancelled.');
+    if ((wasResolving || wasRetrack) && state.solve) {
+      showScreen('screenPlace');
+      drawCanvas();
+    } else {
+      showScreen('screenIdle');
+    }
     updateButtons();
   }
 
@@ -1103,9 +1304,51 @@
     }
 
     const quality = parseInt($('quality').value, 10) || 960;
-    const lens = $('solver3').value!=='colmap' && $('lensSearch').checked;
+    const solverName = $('solver3').value || 'builtin';
+    const lens = solverName !== 'colmap' && $('lensSearch').checked;
+    const srcStart = clip.srcInSec != null ? clip.srcInSec : (clip.inSec || 0);
+    const cacheKey = `${clip.mediaPath}|${srcStart.toFixed(4)}|${(clip.durSec || 0).toFixed(4)}|${(clip.fps || 30).toFixed(3)}|${quality}|${lens ? 1 : 0}|${solverName}`;
+    const forceRetrack = !!state.forceRetrack;
+    state.forceRetrack = false;
+
+    if (!state.retrack) {
+      state.tracks = [newTargetSlot(0)];
+      state.active = 0;
+      state.undo = [];
+      state.redo = [];
+      state.ign = [];
+      state.ignDirty = false;
+      state.pickedPts = [];
+      state.poly = null;
+      state.hoverPreview = null;
+      state.hoverTarget = null;
+      state.hoverGiz = null;
+      state.drag = null;
+    }
+
+    if (!forceRetrack && state.solveCache[cacheKey]) {
+      const cached = state.solveCache[cacheKey];
+      if (fs.existsSync(cached.solveFile) && fs.existsSync(cached.prevDir)) {
+        try {
+          const solve = JSON.parse(fs.readFileSync(cached.solveFile, 'utf8'));
+          if (solve && solve.ok) {
+            state.solveCacheKey = cacheKey;
+            log(`Loaded cached 3D camera solve (${quality}p)`);
+            if (state.retrack) {
+              state.workDir = cached.workDir;
+              state.prevDir = cached.prevDir;
+              handleRetrackScale(solve);
+            } else {
+              enterPlaceScreen(clip, solve, cached.workDir, cached.prevDir, false);
+            }
+            return;
+          }
+        } catch (_) {}
+      }
+    }
+
     if (!workspaces) throw Error('Temporary tracking storage is unavailable. Reopen the panel and try again.');
-    const workDir = state.workDir || workspaces.temporary();
+    const workDir = workspaces.temporary();
     state.workDir = workDir;
     const solveFile = path.join(workDir, 'solve.json');
     const prevDir = path.join(workDir, 'prev');
@@ -1116,6 +1359,7 @@
     state.bg = clip;
     state.workDir = workDir;
     state.prevDir = prevDir;
+    state.solveCacheKey = cacheKey;
     showScreen('screenWork');
     $('wTitle').textContent = 'Analyzing footage';
     $('wFrames').textContent = clip.name;
@@ -1124,7 +1368,6 @@
     if ($('liveImg')) $('liveImg').hidden = true;
     if ($('liveWait')) $('liveWait').hidden = false;
 
-    const srcStart = clip.srcInSec != null ? clip.srcInSec : (clip.inSec || 0);
     const args = [
       path.join(extRoot(), 'engine', 'cli.js'),
       'analyze',
@@ -1137,10 +1380,10 @@
       '--out', solveFile,
       '--previews', prevDir,
     ];
-    if (lens && $('solver3').value!=='colmap') args.push('--lens');
+    if (lens && solverName !== 'colmap') args.push('--lens');
 
     log(`Spawning CLI analyze (${quality}p, lens=${lens})`);
-    const external = $('solver3').value==='colmap';
+    const external = solverName === 'colmap';
     const python=path.join(process.env.APPDATA,'openTracker','engines-v1','Scripts','python.exe');
     if(external){
       if(!fs.existsSync(python))throw Error('Install optional engines first.');
@@ -1199,6 +1442,9 @@
       try {
         const solve = JSON.parse(fs.readFileSync(solveFile, 'utf8'));
         if (!solve || !solve.ok) throw new Error((solve && solve.error) || 'Empty camera solve');
+        if (state.solveCacheKey) {
+          state.solveCache[state.solveCacheKey] = { workDir, prevDir, solveFile };
+        }
         if (state.retrack) {
           handleRetrackScale(solve);
         } else {
@@ -1227,7 +1473,7 @@
       if (tr.selState.poly) tr.selState.poly = tr.selState.poly.map(([x, y]) => [x * sx, y * sy]);
       tr.selState.refFrame = Math.min(tr.selState.refFrame || 0, solve.frames - 1);
     });
-    enterPlaceScreen(state.bg, solve, state.workDir, state.prevDir);
+    enterPlaceScreen(state.bg, solve, state.workDir, state.prevDir, true);
   }
 
   function renderSolveQuality(solve) {
@@ -1248,14 +1494,29 @@
     log('Camera solve ' + grade + ' · ' + metric + ' ' + value + ' · ' + $('solvePoints3').textContent);
   }
 
-  function enterPlaceScreen(clip, solve, workDir, prevDir) {
+  function enterPlaceScreen(clip, solve, workDir, prevDir, keepTargets = false) {
     state.bg = clip;
     state.solve = solve;
     state.workDir = workDir;
     state.prevDir = prevDir;
     state.imgCache = new Map();
     state.curFrame = state.requestedFrame = 0;
+    state.hoverPreview = null;
+    state.hoverTarget = null;
+    state.hoverGiz = null;
+    state.drag = null;
+    state.poly = null;
+    state.drawBox = null;
+    state.enteredPlaceAt = Date.now();
+    const sw = Math.max(1, solve.width || 640);
+    const sh = Math.max(1, solve.height || 360);
+    const maxSide = 640;
+    const scaleCanvas = Math.max(sw, sh) > maxSide ? maxSide / Math.max(sw, sh) : 1;
     const canvas = $('view');
+    canvas.width = Math.max(2, Math.round(sw * scaleCanvas));
+    canvas.height = Math.max(2, Math.round(sh * scaleCanvas));
+    canvas.style.aspectRatio = `${sw} / ${sh}`;
+    canvas.classList.toggle('is-portrait', sh > sw);
     canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
     state.zoom = 1;
     state.panX = 0;
@@ -1270,7 +1531,7 @@
     renderTargetsBar();
     syncTargetToUI();
     refreshLayers();
-    if (activeSlot().selState) applySelState(activeSlot().selState, false);
+    if (keepTargets && activeSlot().selState) applySelState(activeSlot().selState, false);
     else drawCanvas();
     updateButtons();
   }
@@ -1378,6 +1639,7 @@
     try {
       const layer = state.layer;
       const lk = layerKey(layer);
+      delete state.contentCache[lk];
 
       // Neutralize earlier attach keys before re-measuring or computing keyframes
       const tState = await evalHost(`OT_tetherState(${layer.track}, ${layer.clip})`, 10000).catch(() => null);
@@ -1397,6 +1659,23 @@
         throw new Error('This clip has an Opacity Mask. Nest the clip first, then attach the Nest.');
       }
 
+      if (!(info.nw > 4 && info.nh > 4) && info.mediaPath) {
+        const dims = await loadMediaImageSize(info.mediaPath);
+        if (dims) {
+          const sw0 = (info.seq && info.seq.w) || dims[0];
+          const sh0 = (info.seq && info.seq.h) || dims[1];
+          info.nw = dims[0];
+          info.nh = dims[1];
+          if (info.motion && info.motion.anchor) {
+            info.motion.anchor = [
+              (info.motion.anchor[0] / Math.max(1, sw0)) * dims[0],
+              (info.motion.anchor[1] / Math.max(1, sh0)) * dims[1],
+            ];
+          }
+        }
+      }
+      if (info.nw > 4) layer.nw = info.nw;
+      if (info.nh > 4) layer.nh = info.nh;
       if (!state.origMotion[lk]) {
         state.origMotion[lk] = info.motion;
       }
@@ -1418,19 +1697,81 @@
       const ovStart = Math.max(bgStart, lStart);
       const ovEnd = Math.min(bgEnd, lEnd);
       const ovIn = lIn + Math.max(0, ovStart - lStart);
-      const refPos = typeof info.playhead === 'number'
-        ? Math.max(0, Math.min(state.solve.frames - 1, (info.playhead - bgStart) * (state.solve.fps || 30)))
-        : (slot.target.refFrame || 0);
 
+      const fpsSolve = state.solve.fps || 30;
+      const rawPos = typeof info.playhead === 'number' ? (info.playhead - bgStart) * fpsSolve : NaN;
+      const clampedPos = Number.isFinite(rawPos) ? Math.max(0, Math.min(state.solve.frames - 1, rawPos)) : NaN;
+      const frameAtPlayhead = Number.isFinite(clampedPos) ? slot.track.frames[Math.round(clampedPos)] : null;
+      const refPos =
+        Number.isFinite(rawPos) &&
+        rawPos >= -0.5 &&
+        rawPos <= state.solve.frames - 0.5 &&
+        frameAtPlayhead &&
+        frameAtPlayhead.valid
+          ? clampedPos
+          : ((slot.target && slot.target.refFrame) || 0);
+
+      // Snapshot clean clip state for Undo before OT_resetMotion alters Motion for plane measurement
+      state.snapN += 1;
+      const snapPath = path.join(state.workDir, `snap-${state.snapN}.json`);
+      await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(snapPath)})`, 15000);
+
+      const hasCrop = !!(info.cropv && info.cropv.some((v) => v > 0.1));
       let content = null;
-      if (kind === 'text' || (info.cropv && info.cropv.some((v) => v > 0))) {
-        content = await measureLayerContent(layer);
+      if (placeMode === 'box') {
+        if (mode === 'plane') {
+          if (kind !== 'text' && info.kind === 'video') {
+            if (hasCrop) {
+              const [cl, ct, cr, cb] = info.cropv;
+              content = [
+                (cl / 100) * seqW,
+                (ct / 100) * seqH,
+                (1 - cr / 100) * seqW,
+                (1 - cb / 100) * seqH,
+              ];
+            }
+          } else {
+            const lw = info.nw > 4 ? info.nw : seqW;
+            const lh = info.nh > 4 ? info.nh : seqH;
+            const curMo = info.motion || {};
+            const moChanged =
+              !curMo.pos ||
+              Math.abs(curMo.pos[0] - seqW * 0.5) > 1 ||
+              Math.abs(curMo.pos[1] - seqH * 0.5) > 1 ||
+              Math.abs((curMo.scale != null ? curMo.scale : 100) - 100) > 0.2 ||
+              Math.abs(curMo.rot || 0) > 0.1 ||
+              !curMo.anchor ||
+              Math.abs(curMo.anchor[0] - lw * 0.5) > 1 ||
+              Math.abs(curMo.anchor[1] - lh * 0.5) > 1;
+            if (moChanged) {
+              await evalHost(`OT_resetMotion(${layer.track}, ${layer.clip}, ${seqW}, ${seqH}, ${info.nw || 0}, ${info.nh || 0})`, 10000);
+            }
+            content = await measureLayerContent({ ...layer, startSec: lStart, endSec: lEnd });
+            if (content && kind !== 'text' && !hasCrop) {
+              const xL = (seqW - lw) * 0.5;
+              const yT = (seqH - lh) * 0.5;
+              const touchesEdge = content[0] <= 2 || content[1] <= 2 || content[2] >= seqW - 3 || content[3] >= seqH - 3;
+              const matchesLayerRect =
+                Math.abs(content[0] - Math.max(0, xL)) <= 8 &&
+                Math.abs(content[1] - Math.max(0, yT)) <= 8 &&
+                Math.abs(content[2] - Math.min(seqW, xL + lw)) <= 8 &&
+                Math.abs(content[3] - Math.min(seqH, yT + lh)) <= 8;
+              if (matchesLayerRect || ((info.nw > seqW || info.nh > seqH) && touchesEdge)) {
+                content = null;
+              }
+            }
+          }
+        } else if (kind === 'text' || info.kind !== 'video' || hasCrop) {
+          content = await measureLayerContent({ ...layer, startSec: lStart, endSec: lEnd });
+        }
       }
 
       const framing = await detectBgFraming();
       const keyOpts = {
         seqW,
         seqH,
+        nw: info.nw || 0,
+        nh: info.nh || 0,
         seqFps,
         analysisFps: state.solve.fps || seqFps,
         bgStart,
@@ -1473,18 +1814,16 @@
 
       let keys = result.keys;
       if (!framing.id) {
+        const mapPair = (x, y) => [framing.ox + x * framing.sx, framing.oy + y * framing.sy];
         keys = keys.map((k) => {
           const nk = { ...k };
           if (nk.c) nk.c = nk.c.map((v, i) => (i % 2 === 0 ? framing.ox + v * framing.sx : framing.oy + v * framing.sy));
-          if (nk.pos) nk.pos = [framing.ox + nk.pos[0] * framing.sx, framing.oy + nk.pos[1] * framing.sy];
+          if (nk.pos) nk.pos = mapPair(nk.pos[0], nk.pos[1]);
           if (typeof nk.scale === 'number') nk.scale *= framing.sx;
           return nk;
         });
+        if (c1) c1 = c1.map((v, i) => (i % 2 === 0 ? framing.ox + v * framing.sx : framing.oy + v * framing.sy));
       }
-
-      state.snapN += 1;
-      const snapPath = path.join(state.workDir, `snap-${state.snapN}.json`);
-      await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(snapPath)})`, 15000);
 
       const payloadPath = path.join(state.workDir, `payload-${state.snapN}.json`);
       fs.writeFileSync(
@@ -1508,6 +1847,10 @@
       const applyFn = mode === 'plane' ? 'OT_applyPlane' : 'OT_applyPoint';
       const applyRes = await evalHost(`${applyFn}(${JSON.stringify(payloadPath)})`, 120000);
       if (!applyRes || !applyRes.ok) throw new Error((applyRes && applyRes.error) || 'Failed applying keyframes.');
+      if (applyRes.layer && applyRes.layer[0] > 4 && applyRes.layer[1] > 4) {
+        layer.nw = applyRes.layer[0];
+        layer.nh = applyRes.layer[1];
+      }
 
       const shadowOn = $('shadowOn').checked;
       if (shadowOn || state.shadowed[lk]) {
@@ -1780,15 +2123,27 @@
       };
     });
 
-    document.querySelectorAll('#kindSeg .seg, #modeSeg .seg').forEach((btn) => {
+    document.querySelectorAll('#kindSeg .seg').forEach((btn) => {
       btn.onclick = () => {
         btn.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        window.otPreferences.set(btn.parentElement.id, btn.dataset.k || btn.dataset.mode);
+        activeSlot().kindAuto = false;
+        const targetMode = btn.dataset.k === 'text' ? 'stick' : 'plane';
+        document.querySelectorAll('#modeSeg .seg').forEach((m) => {
+          m.classList.toggle('active', m.dataset.mode === targetMode);
+        });
+      };
+    });
+
+    document.querySelectorAll('#modeSeg .seg').forEach((btn) => {
+      btn.onclick = () => {
+        btn.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
       };
     });
 
     $('btnTrack').onclick = () => runAnalyze();
+    if ($('btnCancelWork')) $('btnCancelWork').onclick = cancelAnalysis;
     const forceClipRefresh = async () => {
       state.thumbKey = null;
       state.lastSelKey = null;
@@ -1894,6 +2249,12 @@
     $('btnUndo').onclick = doUndo;
     $('btnRedo').onclick = doRedo;
     $('btnClearSel').onclick = () => {
+      const slot = activeSlot();
+      const hasGeom = !!(slot && slot.target) || !!(state.poly && state.poly.length) || !!(state.pickedPts && state.pickedPts.length);
+      if (!hasGeom && state.tracks.length > 1) {
+        removeTargetSlot(state.active);
+        return;
+      }
       state.poly = null;
       state.pickedPts = [];
       applySelState(null, true);
@@ -1924,6 +2285,7 @@
     };
     $('btnRetrack').onclick = () => {
       if (!state.bg || !state.solve) return;
+      state.forceRetrack = true;
       state.retrack = { oldW: state.solve.width, oldH: state.solve.height };
       state.sel = state.bg;
       runAnalyze();
@@ -2013,11 +2375,13 @@
     });
 
     canvas.addEventListener('mousedown', (e) => {
-      if (!state.solve || !OtAttach) return;
+      if (!state.solve || !OtAttach || state.busy || state.screen !== 'screenPlace') return;
+      if (Date.now() - (state.enteredPlaceAt || 0) < 250) return;
       if (e.button === 1 || e.shiftKey) {
         state.drag = { mode: 'pan', sx: e.clientX, sy: e.clientY, px: state.panX, py: state.panY };
         return;
       }
+      if (e.button !== 0) return;
       const pt = canvasToSolveCoords(e);
       if (state.ignMode) {
         state.poly = state.poly || [];
@@ -2029,7 +2393,45 @@
       const giz = hitTestGizmo(e.clientX, e.clientY);
       if (giz) {
         const slot = activeSlot();
-        state.drag = { ...giz, sx: e.clientX, sy: e.clientY, off0: slot.off.slice(), rot0: slot.rot.slice(), size0: slot.size };
+        const r = canvas.getBoundingClientRect();
+        const pxToCvX = canvas.width / Math.max(1, r.width);
+        const pxToCvY = canvas.height / Math.max(1, r.height);
+        let planeInv = null;
+        if ((giz.mode === 'move' || giz.mode === 'freePlane') && slot.track && state.solve && state.solve.cams) {
+          const cam = state.solve.cams[state.curFrame];
+          const fr = OtAttach.sample(slot.track, state.curFrame);
+          const mb = slot.track.moveBasis || slot.track.basis;
+          if (cam && fr && fr.cx != null && mb) {
+            const eps = Math.max(0.05, gizmoRadiusWorld(fr) * 0.25);
+            const o = slot.track.worldOrigin;
+            const c0 = solveToCanvasCoords(fr.cx, fr.cy);
+            const prU = OtAttach.projectCam(cam, [o[0] + mb.u[0] * eps, o[1] + mb.u[1] * eps, o[2] + mb.u[2] * eps], state.solve.f, state.solve.cx, state.solve.cy, state.solve.k1 || 0);
+            const prV = OtAttach.projectCam(cam, [o[0] + mb.v[0] * eps, o[1] + mb.v[1] * eps, o[2] + mb.v[2] * eps], state.solve.f, state.solve.cx, state.solve.cy, state.solve.k1 || 0);
+            if (prU && prV) {
+              const cu = solveToCanvasCoords(prU.u, prU.v);
+              const cv = solveToCanvasCoords(prV.u, prV.v);
+              const a11 = (cu[0] - c0[0]) / eps, a21 = (cu[1] - c0[1]) / eps;
+              const a12 = (cv[0] - c0[0]) / eps, a22 = (cv[1] - c0[1]) / eps;
+              const det = a11 * a22 - a12 * a21;
+              if (Math.abs(det) > 1e-2) {
+                planeInv = [a22 / det, -a12 / det, -a21 / det, a11 / det];
+              }
+            }
+          }
+        }
+        state.drag = {
+          ...giz,
+          sx: e.clientX,
+          sy: e.clientY,
+          smx: (e.clientX - r.left) * pxToCvX,
+          smy: (e.clientY - r.top) * pxToCvY,
+          pxToCvX,
+          pxToCvY,
+          planeInv,
+          off0: slot.off.slice(),
+          rot0: slot.rot.slice(),
+          size0: slot.size,
+        };
         return;
       }
 
@@ -2122,18 +2524,46 @@
           drawCanvas();
         }
       } else if (state.drag.mode === 'move' || state.drag.mode === 'freePlane') {
-        const dx = (e.clientX - state.drag.sx) * 0.014;
-        const dy = (e.clientY - state.drag.sy) * 0.014;
         const slot = activeSlot();
-        slot.off[0] = Math.max(-8, Math.min(8, state.drag.off0[0] + dx));
-        slot.off[1] = Math.max(-8, Math.min(8, state.drag.off0[1] + dy));
+        let doffX = (e.clientX - state.drag.sx) * 0.012;
+        let doffY = (e.clientY - state.drag.sy) * 0.012;
+        if (state.drag.planeInv) {
+          const dxCv = (e.clientX - state.drag.sx) * (state.drag.pxToCvX || 1);
+          const dyCv = (e.clientY - state.drag.sy) * (state.drag.pxToCvY || 1);
+          const [i00, i01, i10, i11] = state.drag.planeInv;
+          doffX = i00 * dxCv + i01 * dyCv;
+          doffY = i10 * dxCv + i11 * dyCv;
+          const maxStep = 6;
+          const mag = Math.hypot(doffX, doffY);
+          if (mag > maxStep) {
+            doffX = (doffX / mag) * maxStep;
+            doffY = (doffY / mag) * maxStep;
+          }
+        }
+        slot.off[0] = Math.max(-8, Math.min(8, state.drag.off0[0] + doffX));
+        slot.off[1] = Math.max(-8, Math.min(8, state.drag.off0[1] + doffY));
         syncTargetToUI();
         rebuildTrack(false, false);
       } else if (state.drag.mode === 'rotRing') {
-        const delta = (e.clientX - state.drag.sx) * 0.6;
         const slot = activeSlot();
         const ri = state.drag.rotIdx;
         const lim = ri === 2 ? 180 : 90;
+        let delta = (e.clientX - state.drag.sx) * 0.6;
+        if (ri === 2 && state.drag.cPt) {
+          const r = canvas.getBoundingClientRect();
+          const curMx = (e.clientX - r.left) * (state.drag.pxToCvX || 1);
+          const curMy = (e.clientY - r.top) * (state.drag.pxToCvY || 1);
+          const a0 = Math.atan2(state.drag.smy - state.drag.cPt[1], state.drag.smx - state.drag.cPt[0]);
+          const a1 = Math.atan2(curMy - state.drag.cPt[1], curMx - state.drag.cPt[0]);
+          let dAng = ((a1 - a0) * 180) / Math.PI;
+          while (dAng > 180) dAng -= 360;
+          while (dAng < -180) dAng += 360;
+          delta = dAng;
+        } else if (state.drag.tan2d) {
+          const [tx, ty] = state.drag.tan2d;
+          const tl = Math.hypot(tx, ty);
+          if (tl > 1) delta = (((e.clientX - state.drag.sx) * tx + (e.clientY - state.drag.sy) * ty) / tl) * 0.6;
+        }
         slot.rot[ri] = Math.max(-lim, Math.min(lim, Math.round(state.drag.rot0[ri] + delta)));
         syncTargetToUI();
         rebuildTrack(false, false);
@@ -2150,11 +2580,12 @@
         syncTargetToUI();
         rebuildTrack(false, false);
       } else if (state.drag.mode === 'axis') {
-        const dx = e.clientX - state.drag.sx;
-        const dy = e.clientY - state.drag.sy;
+        const dxCv = (e.clientX - state.drag.sx) * (state.drag.pxToCvX || 1);
+        const dyCv = (e.clientY - state.drag.sy) * (state.drag.pxToCvY || 1);
         const dir = state.drag.dir2d;
         const len = Math.max(1, Math.hypot(dir[0], dir[1]));
-        const delta = ((dx * dir[0] + dy * dir[1]) / len) * 0.015;
+        const projPx = (dxCv * dir[0] + dyCv * dir[1]) / len;
+        const delta = projPx * (state.drag.worldPerPx || 0.015);
         const slot = activeSlot();
         const ai = state.drag.axis === 'x' ? 0 : state.drag.axis === 'y' ? 1 : 2;
         slot.off[ai] = Math.max(-8, Math.min(8, state.drag.off0[ai] + delta));
@@ -2247,8 +2678,13 @@
   }
 
   async function pollPremiere(forceLoad = false) {
-    if (state.screen === 'screen2') return;
+    if (state.screen === 'screen2' || state.screen === 'screenWork' || state.busy || state.child) return;
+    if (!forceLoad && state.polling) return;
+    state.polling = true;
     try {
+      if (state.screen === 'screenPlace') {
+        await refreshLayers();
+      }
       const sel = await evalHost(`OT_getSelection(${forceLoad ? 'true' : 'false'})`, 5000);
       state.hostOk = true;
 
@@ -2286,7 +2722,8 @@
               if (!state.layers.some((l) => layerKey(l) === sk)) {
                 await refreshLayers();
               }
-              await chooseLayer(sel);
+              const listed = state.layers.find((l) => layerKey(l) === sk) || sel;
+              await chooseLayer(listed);
             }
           }
         } else if (forceLoad) {
@@ -2307,6 +2744,8 @@
       if (forceLoad && state.screen === 'screenIdle') {
         window.otMediaErrors.show('Could not load the selection. Open a sequence and select a video clip.');
       }
+    } finally {
+      state.polling = false;
     }
   }
 
@@ -2358,7 +2797,6 @@
       'ignScope', 'placeMode', 'timeBase', 'hideBehindCam']);
     for (const [id, key] of Object.entries({
       qPills: 'q', gizmoSeg: 'giz', methodPills: 'm',
-      kindSeg: 'k', modeSeg: 'mode',
     })) {
       const saved = prefs.get(id);
       const button = Array.from($(id).querySelectorAll('button')).find((b) => b.dataset[key] === saved);
@@ -2386,6 +2824,12 @@
     } catch (_) {
       log('Premiere host not connected (standalone preview).');
     }
+    pollPremiere(false);
+    setInterval(() => {
+      if (!document.hidden) pollPremiere(false);
+    }, 800);
+    window.addEventListener('focus', () => pollPremiere(false));
+    document.addEventListener('mouseenter', () => pollPremiere(false));
     window.otCanReload = () => !state.busy && !state.child && !state.sel && !state.bg &&
       (state.screen === 'screenIdle' || state.screen === 'screen2') &&
       (!tracker2Panel || !tracker2Panel.hasWork());

@@ -132,11 +132,14 @@
     let minI = 0;
     if (A[4] < A[minI * 3 + minI]) minI = 1;
     if (A[8] < A[minI * 3 + minI]) minI = 2;
-    return unit([V[minI], V[3 + minI], V[6 + minI]]);
+    return {
+      normal: unit([V[minI], V[3 + minI], V[6 + minI]]),
+      ev: [A[0], A[4], A[8]].sort((a, b) => a - b),
+    };
   }
 
   /**
-   * Distance-weighted PCA plane fit: returns { origin, normal, rms }.
+   * Distance-weighted PCA plane fit: returns { origin, normal, rms, ev }.
    */
   function fitPlane(pts, camPos, weights) {
     if (!pts.length) return null;
@@ -164,7 +167,8 @@
     }
     C[3] = C[1]; C[6] = C[2]; C[7] = C[5];
 
-    let normal = eigSmallest3(C);
+    const eig = eigSmallest3(C);
+    let normal = eig.normal;
     if (camPos && dot(normal, sub(camPos, origin)) < 0) {
       normal = mul(normal, -1);
     }
@@ -177,22 +181,21 @@
     return {
       origin,
       normal,
+      ev: eig.ev,
       rms: Math.sqrt(errSq / pts.length),
     };
   }
 
   /**
-   * Multi-scale RANSAC plane fitting followed by weighted PCA refinement.
+   * Weighted multi-scale RANSAC plane fitting with planarity eigenvalue checks
+   * and 3-round IRLS refinement.
    */
-  function robustPlane(pts, camPos) {
+  function robustPlane(pts, camPos, weights = null, items2d = null, imgW = 960) {
     const N = pts.length;
     if (N < 3) return null;
 
-    // Estimate characteristic local spread
-    let medDist = 0;
     const dists = pts.map((p) => norm(sub(p, camPos || [0, 0, 0]))).sort((a, b) => a - b);
-    medDist = dists[dists.length >> 1] || 10;
-    const baseTol = Math.max(0.03, medDist * 0.015);
+    const medDist = dists[dists.length >> 1] || 10;
 
     let seed = 7919 + N;
     const rnd = () => {
@@ -200,18 +203,35 @@
       return seed / 4294967296;
     };
 
-    let bestInliers = [];
+    const scales = [
+      Math.max(0.015, medDist * 0.008),
+      Math.max(0.025, medDist * 0.016),
+      Math.max(0.045, medDist * 0.035),
+    ];
+    const trials = Math.min(500, Math.max(80, N * 6));
+    const minArea2D = 0.0004 * imgW * imgW;
+
     let bestPlane = null;
-    const scales = [baseTol * 0.6, baseTol, baseTol * 1.8];
-    const trials = Math.min(180, Math.max(40, N * 3));
+    let bestTol = scales[1];
+    let bestInliers = [];
+    let bestWScore = -1;
 
     for (let s = 0; s < scales.length; s++) {
       const tol = scales[s];
+      let scaleBestPlane = null;
+      let scaleBestScore = -1;
+      let scaleBestInl = [];
       for (let t = 0; t < trials; t++) {
         const i0 = Math.floor(rnd() * N);
         const i1 = Math.floor(rnd() * N);
         const i2 = Math.floor(rnd() * N);
         if (i0 === i1 || i1 === i2 || i0 === i2) continue;
+
+        if (items2d && items2d[i0] && items2d[i1] && items2d[i2]) {
+          const a = items2d[i0], b = items2d[i1], c = items2d[i2];
+          const area2 = Math.abs((b.u - a.u) * (c.v - a.v) - (c.u - a.u) * (b.v - a.v)) * 0.5;
+          if (area2 < minArea2D) continue;
+        }
 
         const cr = cross(sub(pts[i1], pts[i0]), sub(pts[i2], pts[i0]));
         const area = norm(cr);
@@ -219,33 +239,69 @@
         const n = mul(cr, 1 / area);
         const o = pts[i0];
 
+        let wScore = 0;
         const inl = [];
         for (let k = 0; k < N; k++) {
           if (Math.abs(dot(sub(pts[k], o), n)) <= tol) {
             inl.push(k);
+            wScore += weights ? weights[k] : 1;
           }
         }
-        if (inl.length > bestInliers.length) {
-          bestInliers = inl;
-          bestPlane = { origin: o, normal: n };
+        if (wScore > scaleBestScore || (wScore === scaleBestScore && inl.length > scaleBestInl.length)) {
+          scaleBestScore = wScore;
+          scaleBestInl = inl;
+          scaleBestPlane = { origin: o, normal: n };
+        }
+      }
+      if (scaleBestPlane && scaleBestInl.length >= Math.min(4, N)) {
+        // Accept tightest scale that explains enough weighted support
+        const totalW = weights ? weights.reduce((a, b) => a + b, 0) : N;
+        bestPlane = scaleBestPlane;
+        bestTol = tol;
+        bestInliers = scaleBestInl;
+        bestWScore = scaleBestScore;
+        if (scaleBestScore >= totalW * 0.45 && scaleBestInl.length >= Math.min(6, N)) {
+          break;
         }
       }
     }
 
     if (!bestPlane || bestInliers.length < Math.min(4, N)) {
-      const fallback = fitPlane(pts, camPos);
+      const fallback = fitPlane(pts, camPos, weights);
       if (!fallback) return null;
-      return { ...fallback, inliers: N };
+      return { ...fallback, inliers: N, weight: weights ? weights.reduce((a, b) => a + b, 0) : N };
     }
 
-    const inlPts = bestInliers.map((idx) => pts[idx]);
-    // Distance-weighted refinement around median inlier centroid
-    const cen = inlPts.reduce((acc, p) => add(acc, p), [0, 0, 0]).map((v) => v / inlPts.length);
-    const w = inlPts.map((p) => 1 / (1 + norm(sub(p, cen))));
-    const refined = fitPlane(inlPts, camPos, w);
+    // 3-pass IRLS weighted PCA refinement + planarity check
+    let curPlane = fitPlane(bestInliers.map((idx) => pts[idx]), camPos, bestInliers.map((idx) => (weights ? weights[idx] : 1)));
+    let curInliers = bestInliers;
+    for (let pass = 0; pass < 3 && curPlane; pass++) {
+      const nextInl = [];
+      const nextPts = [];
+      const nextW = [];
+      for (let k = 0; k < N; k++) {
+        const d = Math.abs(dot(sub(pts[k], curPlane.origin), curPlane.normal));
+        if (d <= bestTol * 1.25) {
+          nextInl.push(k);
+          nextPts.push(pts[k]);
+          const wBase = weights ? weights[k] : 1;
+          nextW.push(wBase / (1 + (d / Math.max(1e-4, bestTol)) ** 2));
+        }
+      }
+      if (nextInl.length < 4) break;
+      const ref = fitPlane(nextPts, camPos, nextW);
+      if (!ref) break;
+      curPlane = ref;
+      curInliers = nextInl;
+    }
+
+    const totalWeight = curInliers.reduce((acc, idx) => acc + (weights ? weights[idx] : 1), 0);
     return {
-      ...refined,
-      inliers: bestInliers.length,
+      ...curPlane,
+      inliers: curInliers.length,
+      inlierIdx: curInliers,
+      weight: totalWeight,
+      wScore: bestWScore,
     };
   }
 
@@ -445,7 +501,10 @@
         if (!pr) continue;
         const d2 = (pr.u - x) * (pr.u - x) + (pr.v - y) * (pr.v - y);
         if (d2 <= r2) {
-          out.push({ idx: i, id: pt.id, p, u: pr.u, v: pr.v, z: pr.pz, d2, err: pt.err || 0 });
+          const span = pt.a != null && pt.b != null ? (pt.b - pt.a + 1) : 120;
+          const err = pt.err || 0;
+          const ptQ = (Math.min(Math.max(1, span), 120) / 120) / (1 + 2.5 * err);
+          out.push({ idx: i, id: pt.id, p, u: pr.u, v: pr.v, z: pr.pz, d2, err, ptQ });
         }
       }
       out.sort((a, b) => a.d2 - b.d2);
@@ -458,36 +517,70 @@
     return res;
   }
 
-  function pickBestLocalPlane(items, clickX, clickY, camPos) {
+  function pickBestLocalPlane(items, clickX, clickY, camPos, radiusPx = 160, imgW = 960, ray = null) {
     if (items.length < 4) return null;
+    const sigma = Math.max(12, radiusPx * 0.6);
     const medZ = items.map((it) => it.z).sort((a, b) => a - b)[items.length >> 1] || 10;
     const maxRms = Math.max(0.05, medZ * 0.038);
     let pool = items.slice(0, 90);
-    let bestCand = null;
+    const totalW = pool.reduce((acc, it) => acc + Math.exp(-it.d2 / (2 * sigma * sigma)) * (it.ptQ || 1), 0);
+    const cands = [];
 
     for (let peel = 0; peel < 3 && pool.length >= 4; peel++) {
-      const plane = robustPlane(pool.map((it) => it.p), camPos);
-      if (!plane || plane.inliers < 4 || plane.rms > maxRms) break;
+      const weights = pool.map((it) => Math.exp(-it.d2 / (2 * sigma * sigma)) * (it.ptQ || 1));
+      const plane = robustPlane(pool.map((it) => it.p), camPos, weights, pool, imgW);
+      if (!plane || plane.inliers < (peel === 0 ? 4 : 3) || plane.rms > maxRms) break;
+      if (plane.ev && plane.ev[2] > 1e-12 && plane.ev[1] < 0.015 * plane.ev[2]) {
+        // Collinear strip — peel away and try next structure
+        const dropSet = new Set(plane.inlierIdx || []);
+        pool = pool.filter((_, idx) => !dropSet.has(idx));
+        continue;
+      }
 
-      const tol = Math.max(0.025, medZ * 0.02);
+      const inlIdxSet = new Set(plane.inlierIdx || []);
       const inlItems = [];
       const restItems = [];
+      const tol = Math.max(0.025, medZ * 0.02);
       for (let i = 0; i < pool.length; i++) {
         const d = Math.abs(dot(sub(pool[i].p, plane.origin), plane.normal));
-        if (d <= tol) inlItems.push(pool[i]);
+        if (inlIdxSet.has(i) || d <= tol) inlItems.push(pool[i]);
         else restItems.push(pool[i]);
       }
       if (inlItems.length < 4) break;
 
-      const hDist = hullDistance(inlItems.map((it) => [it.u, it.v]), clickX, clickY);
-      const score = hDist - inlItems.length * 1.2 + (plane.rms / Math.max(0.01, medZ)) * 12;
-      if (!bestCand || score < bestCand.score) {
-        bestCand = { plane, inlItems, hDist, score };
+      let rayS = medZ;
+      if (ray) {
+        const denom = dot(plane.normal, ray.dir);
+        if (Math.abs(denom) > 1e-6) {
+          const hitS = dot(sub(plane.origin, ray.orig), plane.normal) / denom;
+          if (hitS > 0.1) rayS = hitS;
+        }
+        // Reject extreme grazing angles
+        if (Math.abs(dot(plane.normal, ray.dir)) < 0.08) {
+          pool = restItems;
+          continue;
+        }
       }
-      if (hDist <= 4) break; // Click sits right inside this plane's 2D hull
+
+      const hDist = hullDistance(inlItems.map((it) => [it.u, it.v]), clickX, clickY);
+      const wSum = inlItems.reduce((acc, it) => acc + Math.exp(-it.d2 / (2 * sigma * sigma)) * (it.ptQ || 1), 0);
+      cands.push({ plane, inlItems, hDist, weight: wSum, s: rayS });
       pool = restItems;
     }
-    return bestCand;
+
+    if (!cands.length) return null;
+    const maxW = Math.max(...cands.map((c) => c.weight));
+    if (totalW > 0 && maxW < 0.35 * totalW) return null;
+
+    const strongInside = cands.filter((c) => c.weight >= 0.25 * maxW && c.hDist <= 0.1 * radiusPx);
+    if (strongInside.length) {
+      return strongInside.reduce((a, b) => (b.s < a.s ? b : a));
+    }
+    return cands.reduce((a, b) => {
+      const sa = a.weight - 0.5 * (Math.max(0, a.hDist) / Math.max(1, radiusPx)) * maxW;
+      const sb = b.weight - 0.5 * (Math.max(0, b.hDist) / Math.max(1, radiusPx)) * maxW;
+      return sb > sa ? b : a;
+    });
   }
 
   function targetAtDepth(solve, x, y, frame, z, opts = {}) {
@@ -497,6 +590,19 @@
     const [xn, yn] = undistortScalar((x - solve.cx) / solve.f, (y - solve.cy) / solve.f, solve.k1 || 0);
     const pCam = [xn * depth, yn * depth, depth];
     const origin = matTVec(cam.R, sub(pCam, cam.t));
+
+    // If previous target is a confident non-weak plane whose depth at the click agrees within 35%, keep its 3D plane!
+    const prev = opts.prevTarget;
+    if (prev && prev.kind === 'plane' && !prev.weak) {
+      const prevCamZ = matVec(cam.R, prev.origin)[2] + cam.t[2];
+      if (prevCamZ > 0.2 && Math.abs(prevCamZ - depth) / depth < 0.35) {
+        return {
+          ...prev,
+          depthChecked: true,
+        };
+      }
+    }
+
     const camFwd = [cam.R[6], cam.R[7], cam.R[8]];
     const normal = mul(camFwd, -1);
     const basis = surfaceBasis(normal, cam.R, solve.up);
@@ -512,7 +618,7 @@
       v: basis.v,
       stand: false,
       z: depth,
-      depthMeasured: !!opts.depthMeasured,
+      depthMeasured: opts.depthMeasured != null ? opts.depthMeasured : false,
       inliers: opts.inliers || 0,
       rms: opts.rms || 0,
       ptsUsed: opts.ptsUsed || [],
@@ -523,42 +629,46 @@
     const cam = solve.cams[frame];
     if (!cam) return null;
     const ptUse = opts.ptUse || 'auto';
-    if (ptUse === 'one') {
+    if (ptUse === 'one' || ptUse === 'point') {
       return pickNear(solve, x, y, frame, { ...opts, ptUse: 'one', method: opts.method || 'one' });
     }
 
     const cPos = camCenter(cam);
     const W = solve.width || 960;
-    const radii = ptUse === 'area'
+    const ray = unprojectRay(cam, x, y, solve.f, solve.cx, solve.cy, solve.k1 || 0);
+    const radii = (ptUse === 'area' || ptUse === 'best6')
       ? [0.22, 0.38, 0.55]
-      : ptUse === 'surface'
+      : (ptUse === 'surface' || ptUse === 'best3')
         ? [0.10, 0.18, 0.28]
         : [0.06, 0.10, 0.16, 0.25];
 
     let near = [];
     let bestCand = null;
     for (let ri = 0; ri < radii.length; ri++) {
-      near = visiblePointsNear(solve, x, y, frame, Math.max(36, W * radii[ri]));
+      const radiusPx = Math.max(36, W * radii[ri]);
+      near = visiblePointsNear(solve, x, y, frame, radiusPx);
       if (near.length >= 6) {
-        bestCand = pickBestLocalPlane(near, x, y, cPos);
+        bestCand = pickBestLocalPlane(near, x, y, cPos, radiusPx, W, ray);
         if (bestCand && (bestCand.hDist <= W * 0.04 || bestCand.inlItems.length >= 8)) {
           break;
         }
       }
     }
 
+    let weak = false;
     if (!bestCand && near.length >= 4) {
-      const plane = robustPlane(near.slice(0, 80).map((it) => it.p), cPos);
-      if (plane && plane.inliers >= 4) {
+      const weights = near.slice(0, 80).map((it) => it.ptQ || 1);
+      const plane = robustPlane(near.slice(0, 80).map((it) => it.p), cPos, weights, near.slice(0, 80), W);
+      if (plane && plane.inliers >= 4 && (!plane.ev || plane.ev[2] <= 1e-12 || plane.ev[1] >= 0.004 * plane.ev[2])) {
         bestCand = { plane, inlItems: near.slice(0, Math.min(24, near.length)), hDist: 0 };
+        weak = plane.inliers < 6;
       }
     }
 
     if (bestCand) {
       const plane = bestCand.plane;
-      const { orig, dir } = unprojectRay(cam, x, y, solve.f, solve.cx, solve.cy, solve.k1 || 0);
-      let hit = rayPlaneHit(orig, dir, plane.origin, plane.normal);
-      if (!hit || norm(sub(hit, plane.origin)) > norm(sub(plane.origin, orig)) * 2.5) {
+      let hit = rayPlaneHit(ray.orig, ray.dir, plane.origin, plane.normal);
+      if (!hit || norm(sub(hit, plane.origin)) > norm(sub(plane.origin, ray.orig)) * 2.5) {
         hit = plane.origin;
       }
       const basis = surfaceBasis(plane.normal, cam.R, solve.up);
@@ -570,6 +680,7 @@
         kind: 'plane',
         method: opts.method || 'auto',
         ptUse,
+        weak,
         refFrame: frame,
         click: [x, y],
         origin: hit,
@@ -585,14 +696,27 @@
       };
     }
 
-    const kNear = near.slice(0, Math.min(6, near.length));
-    const zs = kNear.map((it) => it.z).sort((a, b) => a - b);
-    return targetAtDepth(solve, x, y, frame, zs.length ? zs[zs.length >> 1] : 10, {
+    const kNear = near.slice(0, Math.min(12, near.length));
+    const sigma = Math.max(kNear.length ? Math.sqrt(kNear[0].d2) * 2 : 20, W * 0.02);
+    const weighted = kNear
+      .map((it) => ({ z: it.z, w: Math.exp(-it.d2 / (2 * sigma * sigma)) / (0.5 + (it.err || 0)) }))
+      .sort((a, b) => a.z - b.z);
+    const wSum = weighted.reduce((acc, it) => acc + it.w, 0);
+    let accW = 0;
+    let medZ = weighted.length ? weighted[0].z : 10;
+    for (let i = 0; i < weighted.length; i++) {
+      accW += weighted[i].w;
+      if (accW >= wSum * 0.5) {
+        medZ = weighted[i].z;
+        break;
+      }
+    }
+    return targetAtDepth(solve, x, y, frame, medZ, {
       kind: 'point',
       method: opts.method || 'auto',
       ptUse,
       inliers: kNear.length,
-      ptsUsed: kNear.map((it) => ({ id: it.id, u: it.u, v: it.v, p: it.p })),
+      ptsUsed: kNear.slice(0, 6).map((it) => ({ id: it.id, u: it.u, v: it.v, p: it.p })),
     });
   }
 
@@ -922,7 +1046,12 @@
       halfH,
       worldOrigin,
       worldCorners,
+      Cc: worldOrigin,
+      C3: worldCorners,
+      W3: halfW * 2,
+      H3: halfH * 2,
       basis: { u: boxU, v: boxV, n: boxN, stand: curTarget.stand },
+      moveBasis: { u: target.u, v: target.v, n: target.normal },
       target: curTarget,
       frames: rawFrames,
       dropoutRate: droppedCorners / Math.max(1, solve.frames),

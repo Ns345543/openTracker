@@ -37,13 +37,13 @@ class Tracker {
     this.cv = cv;
     this.width = width;
     this.height = height;
-    this.targetFeatures = opts.targetFeatures || 800;
-    this.quality = opts.quality != null ? opts.quality : 0.005;
+    this.targetFeatures = opts.targetFeatures || opts.features || 900;
+    this.quality = opts.quality != null ? opts.quality : 0.006;
     this.minDist = opts.minDist != null ? opts.minDist : Math.max(8, Math.round(width / 90));
     this.border = opts.border != null ? opts.border : 6;
-    this.winSize = opts.winSize || (width <= 640 ? 17 : 19);
-    this.pyrLevels = opts.pyrLevels != null ? opts.pyrLevels : (width <= 800 ? 4 : 5);
-    this.fbThresh = opts.fbThresh != null ? opts.fbThresh : 0.85;
+    this.winSize = opts.winSize || 21;
+    this.pyrLevels = opts.pyrLevels != null ? opts.pyrLevels : 5;
+    this.fbThresh = opts.fbThresh != null ? opts.fbThresh : 0.8;
     this.blockSize = opts.blockSize || 3;
 
     this.frameIdx = 0;
@@ -61,8 +61,8 @@ class Tracker {
     this.win = new cv.Size(this.winSize, this.winSize);
     this.criteria = new cv.TermCriteria(
       (cv.TermCriteria_COUNT || 1) + (cv.TermCriteria_EPS || 2),
-      25,
-      0.015
+      30,
+      0.01
     );
     this.detector = new cv.GFTTDetector(
       this.targetFeatures,
@@ -90,9 +90,13 @@ class Tracker {
     const needed = this.targetFeatures - this.active.length;
     if (needed <= 0) return;
 
-    // Mask active features out with minDist exclusion circles
+    // Mask border strips and active features out with minDist exclusion circles
     this.mask.setTo(new cv.Scalar(255));
     const black = new cv.Scalar(0);
+    cv.rectangle(this.mask, new cv.Point(0, 0), new cv.Point(this.width - 1, this.border), black, -1);
+    cv.rectangle(this.mask, new cv.Point(0, this.height - 1 - this.border), new cv.Point(this.width - 1, this.height - 1), black, -1);
+    cv.rectangle(this.mask, new cv.Point(0, 0), new cv.Point(this.border, this.height - 1), black, -1);
+    cv.rectangle(this.mask, new cv.Point(this.width - 1 - this.border, 0), new cv.Point(this.width - 1, this.height - 1), black, -1);
     for (let i = 0; i < this.active.length; i++) {
       const pts = this.active[i].pts;
       const x = pts[pts.length - 2];
@@ -197,7 +201,8 @@ class Tracker {
         this.win,
         this.pyrLevels,
         this.criteria,
-        cv.OPTFLOW_USE_INITIAL_FLOW || 4
+        cv.OPTFLOW_USE_INITIAL_FLOW || 4,
+        0.0001
       );
       cv.calcOpticalFlowPyrLK(
         curGray,
@@ -209,7 +214,8 @@ class Tracker {
         this.win,
         this.pyrLevels,
         this.criteria,
-        cv.OPTFLOW_USE_INITIAL_FLOW || 4
+        cv.OPTFLOW_USE_INITIAL_FLOW || 4,
+        0.0001
       );
 
       const nData = nextMat.data32F;

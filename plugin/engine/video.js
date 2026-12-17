@@ -80,8 +80,11 @@ function probeSize(inputPath) {
   if (!dimMatch) {
     throw new Error('Cannot read video dimensions. ' + (text.trim().split('\n').pop() || inputPath));
   }
-  const width = parseInt(dimMatch[1], 10);
-  const height = parseInt(dimMatch[2], 10);
+  const rotMatch = text.match(/displaymatrix:\s*rotation\s+of\s+(-?\d+(?:\.\d+)?)\s*deg|rotate\s*:\s*(-?\d+)/i);
+  const rotDeg = rotMatch ? Math.abs(parseFloat(rotMatch[1] || rotMatch[2])) : 0;
+  const swapAxes = Math.round(rotDeg) % 180 === 90;
+  const width = parseInt(swapAxes ? dimMatch[2] : dimMatch[1], 10);
+  const height = parseInt(swapAxes ? dimMatch[1] : dimMatch[2], 10);
   const fps = fpsMatch ? parseFloat(fpsMatch[1]) : 30;
   let duration = 0;
   if (durMatch) {
@@ -133,7 +136,7 @@ function decodeGray(inputPath, opts = {}, onFrame) {
     }
     const vfParts = [];
     if (opts.fps && opts.fps > 0) vfParts.push(`fps=${opts.fps}`);
-    vfParts.push(`scale=${outW}:${outH}`);
+    vfParts.push(`scale=${outW}:${outH}:flags=area`);
     args.push('-vf', vfParts.join(','));
     args.push('-f', 'rawvideo', '-pix_fmt', 'gray', '-');
 
@@ -277,7 +280,7 @@ function decodeAndPreview(inputPath, opts = {}, onFrame) {
     const fpsFilter = opts.fps && opts.fps > 0 ? `fps=${opts.fps},` : '';
     const filterGraph =
       `[0:v]${fpsFilter}split=2[fg][fp];` +
-      `[fg]scale=${outW}:${outH},format=gray[outg];` +
+      `[fg]scale=${outW}:${outH}:flags=area,format=gray[outg];` +
       `[fp]scale='if(gte(iw,ih),min(${maxSide},iw),-2)':'if(gte(iw,ih),-2,min(${maxSide},ih))'[outp]`;
 
     args.push(

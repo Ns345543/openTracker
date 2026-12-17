@@ -31,9 +31,25 @@
 #app #wFrames {font:500 12px/1.5 var(--font-sans);text-transform:none;letter-spacing:normal;color:var(--text-secondary)}
 #app #wPct {font:600 24px var(--display);font-variant-numeric:tabular-nums}
 #app #screenWork .work-foot {display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:12px;font-variant-numeric:tabular-nums}
+#app #screenWork .work-actions {margin-top:12px;display:flex}
+#app #screenWork #btnCancelWork {width:100%;min-height:34px}
 #app #liveStage {border-radius:7px;margin:14px 0}
 #app #screenWork .progress-track {height:5px}
-#app #screenPlace .place-toolbar {gap:6px}
+#app #screenPlace .place-toolbar {gap:4px;align-items:center}
+#app #targetsBar {gap:3px;flex:1 1 auto;min-width:0}
+#app #targetsBar .ttab {
+  display:inline-flex;align-items:center;gap:4px;
+  height:22px;min-height:22px;padding:0 6px;border-radius:5px;
+  font-size:11px;line-height:1;white-space:nowrap;
+}
+#app #targetsBar .ttab-add {padding:0 6px}
+#app #targetsBar .ttab-x {
+  display:inline-grid;place-items:center;width:13px;height:13px;border-radius:3px;
+  font-size:11px;line-height:1;opacity:.68;
+}
+#app #targetsBar .ttab-x:hover {opacity:1;background:rgba(128,128,128,.28)}
+#app #screenPlace .toolbar-btns {gap:3px}
+#app #screenPlace .toolbar-btns .mini-btn {height:22px;min-height:22px;min-width:22px;padding:0 5px;border-radius:5px;font-size:11px}
 #app #screenPlace .view-hud-bar {gap:6px;padding:6px}
 #app #screenPlace .hud-btn {min-height:28px;padding:3px 7px;font-size:12px}
 #app #screenPlace .scrubber-bar {gap:7px}
