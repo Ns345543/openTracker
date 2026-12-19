@@ -147,7 +147,10 @@
     layers: [],
     lastSelKey: null,
     origMotion: {},
+    cleanContent: {},
     contentCache: {},
+    attachCache: null,
+    livePending: false,
     shadowed: {},
     bgMap: {},
     imgCache: new Map(),
@@ -406,6 +409,29 @@
     renderLayerSelector();
     updateButtons();
     drawCanvas();
+    if (triggerLive) scheduleLiveUpdate();
+  }
+
+  let liveTimer = 0;
+  function scheduleLiveUpdate() {
+    clearTimeout(liveTimer);
+    const slot = activeSlot();
+    if (!slot || !slot.attached || !slot.track || !state.layer) return;
+    if (!$('liveUpd') || !$('liveUpd').checked) return;
+    liveTimer = setTimeout(() => {
+      if (state.drag) {
+        scheduleLiveUpdate();
+        return;
+      }
+      if (state.busy) {
+        state.livePending = true;
+        return;
+      }
+      const cur = activeSlot();
+      if (cur && cur.attached && cur.track && state.layer && $('liveUpd')?.checked) {
+        attachLayer({ fast: true });
+      }
+    }, 280);
   }
 
   function rebuildTrack(pushUndoSel = false, triggerLive = false) {
@@ -458,6 +484,7 @@
     }
     updateButtons();
     drawCanvas();
+    if (triggerLive) scheduleLiveUpdate();
   }
 
   function applySelState(selState, pushUndo = true) {
@@ -1177,6 +1204,7 @@
   async function chooseLayer(layer) {
     const prevKey = layerKey(state.layer);
     const nextKey = layerKey(layer);
+    if (nextKey !== prevKey) state.attachCache = null;
     state.layer = layer || null;
     activeSlot().layer = state.layer;
     if (!layer) {
@@ -1507,6 +1535,8 @@
     state.drag = null;
     state.poly = null;
     state.drawBox = null;
+    state.attachCache = null;
+    state.livePending = false;
     state.enteredPlaceAt = Date.now();
     const sw = Math.max(1, solve.width || 640);
     const sh = Math.max(1, solve.height || 360);
@@ -1630,143 +1660,193 @@
     }
   }
 
-  async function attachLayer() {
+  async function attachLayer(opts) {
+    const isFast = !!(opts && opts.fast === true);
     const slot = activeSlot();
     if (!slot.track || !state.layer || state.busy || !OtLogic) return;
     state.busy = true;
+    state.livePending = false;
     updateButtons();
 
     try {
       const layer = state.layer;
       const lk = layerKey(layer);
-      delete state.contentCache[lk];
-
-      // Neutralize earlier attach keys before re-measuring or computing keyframes
-      const tState = await evalHost(`OT_tetherState(${layer.track}, ${layer.clip})`, 10000).catch(() => null);
-      if (tState && tState.ok && tState.dirty) {
-        state.snapN += 1;
-        const preSnap = path.join(state.workDir, `presnap-${state.snapN}.json`);
-        await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(preSnap)})`, 20000).catch(() => {});
-        await evalHost(`OT_neutralize(${layer.track}, ${layer.clip})`, 25000);
-      }
-
-      const [info, cInfo] = await Promise.all([
-        evalHost(`OT_getLayerInfo(${layer.track}, ${layer.clip})`, 10000),
-        evalHost(`OT_clipInfo(${layer.track}, ${layer.clip})`, 10000),
-      ]);
-      if (!info || !info.ok) throw new Error((info && info.error) || 'Failed to read layer properties.');
-      if (info.mask) {
-        throw new Error('This clip has an Opacity Mask. Nest the clip first, then attach the Nest.');
-      }
-
-      if (!(info.nw > 4 && info.nh > 4) && info.mediaPath) {
-        const dims = await loadMediaImageSize(info.mediaPath);
-        if (dims) {
-          const sw0 = (info.seq && info.seq.w) || dims[0];
-          const sh0 = (info.seq && info.seq.h) || dims[1];
-          info.nw = dims[0];
-          info.nh = dims[1];
-          if (info.motion && info.motion.anchor) {
-            info.motion.anchor = [
-              (info.motion.anchor[0] / Math.max(1, sw0)) * dims[0],
-              (info.motion.anchor[1] / Math.max(1, sh0)) * dims[1],
-            ];
-          }
-        }
-      }
-      if (info.nw > 4) layer.nw = info.nw;
-      if (info.nh > 4) layer.nh = info.nh;
-      if (!state.origMotion[lk]) {
-        state.origMotion[lk] = info.motion;
-      }
-      const cleanMotion = state.origMotion[lk] || info.motion;
-
-      const seqW = info.seq.w;
-      const seqH = info.seq.h;
-      const seqFps = info.seq.fps || state.solve.fps || 30;
       const kind = document.querySelector('#kindSeg .seg.active')?.dataset.k || 'graphic';
       const mode = document.querySelector('#modeSeg .seg.active')?.dataset.mode || 'plane';
       const placeMode = $('placeMode').value || 'box';
       const timeBase = $('timeBase').value || 'source';
-
       const bgStart = state.bg.startSec || 0;
-      const bgEnd = state.bg.endSec != null ? state.bg.endSec : bgStart + (state.solve.frames / (state.solve.fps || 30));
-      const lStart = (cInfo && cInfo.ok ? cInfo.startSec : info.startSec) || 0;
-      const lEnd = (cInfo && cInfo.ok ? cInfo.endSec : info.endSec) || bgEnd;
-      const lIn = (cInfo && cInfo.ok ? cInfo.inSec : info.inSec) || 0;
-      const ovStart = Math.max(bgStart, lStart);
-      const ovEnd = Math.min(bgEnd, lEnd);
-      const ovIn = lIn + Math.max(0, ovStart - lStart);
+      const cached = state.attachCache;
+      const canUseFast =
+        isFast &&
+        cached &&
+        cached.lk === lk &&
+        cached.kind === kind &&
+        cached.mode === mode &&
+        cached.placeMode === placeMode &&
+        cached.timeBase === timeBase &&
+        cached.bgStart === bgStart &&
+        cached.frames === state.solve.frames;
 
-      const fpsSolve = state.solve.fps || 30;
-      const rawPos = typeof info.playhead === 'number' ? (info.playhead - bgStart) * fpsSolve : NaN;
-      const clampedPos = Number.isFinite(rawPos) ? Math.max(0, Math.min(state.solve.frames - 1, rawPos)) : NaN;
-      const frameAtPlayhead = Number.isFinite(clampedPos) ? slot.track.frames[Math.round(clampedPos)] : null;
-      const refPos =
-        Number.isFinite(rawPos) &&
-        rawPos >= -0.5 &&
-        rawPos <= state.solve.frames - 0.5 &&
-        frameAtPlayhead &&
-        frameAtPlayhead.valid
-          ? clampedPos
-          : ((slot.target && slot.target.refFrame) || 0);
-
-      // Snapshot clean clip state for Undo before OT_resetMotion alters Motion for plane measurement
-      state.snapN += 1;
-      const snapPath = path.join(state.workDir, `snap-${state.snapN}.json`);
-      await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(snapPath)})`, 15000);
-
-      const hasCrop = !!(info.cropv && info.cropv.some((v) => v > 0.1));
-      let content = null;
-      if (placeMode === 'box') {
-        if (mode === 'plane') {
-          if (kind !== 'text' && info.kind === 'video') {
-            if (hasCrop) {
-              const [cl, ct, cr, cb] = info.cropv;
-              content = [
-                (cl / 100) * seqW,
-                (ct / 100) * seqH,
-                (1 - cr / 100) * seqW,
-                (1 - cb / 100) * seqH,
-              ];
-            }
-          } else {
-            const lw = info.nw > 4 ? info.nw : seqW;
-            const lh = info.nh > 4 ? info.nh : seqH;
-            const curMo = info.motion || {};
-            const moChanged =
-              !curMo.pos ||
-              Math.abs(curMo.pos[0] - seqW * 0.5) > 1 ||
-              Math.abs(curMo.pos[1] - seqH * 0.5) > 1 ||
-              Math.abs((curMo.scale != null ? curMo.scale : 100) - 100) > 0.2 ||
-              Math.abs(curMo.rot || 0) > 0.1 ||
-              !curMo.anchor ||
-              Math.abs(curMo.anchor[0] - lw * 0.5) > 1 ||
-              Math.abs(curMo.anchor[1] - lh * 0.5) > 1;
-            if (moChanged) {
-              await evalHost(`OT_resetMotion(${layer.track}, ${layer.clip}, ${seqW}, ${seqH}, ${info.nw || 0}, ${info.nh || 0})`, 10000);
-            }
-            content = await measureLayerContent({ ...layer, startSec: lStart, endSec: lEnd });
-            if (content && kind !== 'text' && !hasCrop) {
-              const xL = (seqW - lw) * 0.5;
-              const yT = (seqH - lh) * 0.5;
-              const touchesEdge = content[0] <= 2 || content[1] <= 2 || content[2] >= seqW - 3 || content[3] >= seqH - 3;
-              const matchesLayerRect =
-                Math.abs(content[0] - Math.max(0, xL)) <= 8 &&
-                Math.abs(content[1] - Math.max(0, yT)) <= 8 &&
-                Math.abs(content[2] - Math.min(seqW, xL + lw)) <= 8 &&
-                Math.abs(content[3] - Math.min(seqH, yT + lh)) <= 8;
-              if (matchesLayerRect || ((info.nw > seqW || info.nh > seqH) && touchesEdge)) {
-                content = null;
-              }
-            }
-          }
-        } else if (kind === 'text' || info.kind !== 'video' || hasCrop) {
-          content = await measureLayerContent({ ...layer, startSec: lStart, endSec: lEnd });
-        }
+      if (!canUseFast) {
+        state.attachCache = null;
+        delete state.contentCache[lk];
       }
 
-      const framing = await detectBgFraming();
+      let hasCustomTransform = false;
+      let info;
+      let cInfo;
+      let cleanMotion;
+      let ovStart;
+      let ovEnd;
+      let ovIn;
+      let refPos;
+      let snapPath;
+      let content = null;
+      let framing;
+
+      if (canUseFast) {
+        hasCustomTransform = cached.hasCustomTransform;
+        info = cached.info;
+        cInfo = cached.cInfo;
+        cleanMotion = cached.cleanMotion;
+        ovStart = cached.ovStart;
+        ovEnd = cached.ovEnd;
+        ovIn = cached.ovIn;
+        refPos = cached.refPos;
+        snapPath = cached.snapPath;
+        content = cached.content;
+        framing = cached.framing;
+      } else {
+        // Neutralize earlier attach keys before re-measuring or computing keyframes
+        const tState = await evalHost(`OT_tetherState(${layer.track}, ${layer.clip})`, 10000).catch(() => null);
+        hasCustomTransform = !!(tState && tState.ok && tState.transformDirty);
+        if (tState && tState.ok && tState.dirty) {
+          state.snapN += 1;
+          const preSnap = path.join(state.workDir, `presnap-${state.snapN}.json`);
+          await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(preSnap)})`, 20000).catch(() => {});
+          await evalHost(`OT_neutralize(${layer.track}, ${layer.clip})`, 25000);
+        }
+
+        [info, cInfo] = await Promise.all([
+          evalHost(`OT_getLayerInfo(${layer.track}, ${layer.clip})`, 10000),
+          evalHost(`OT_clipInfo(${layer.track}, ${layer.clip})`, 10000),
+        ]);
+        if (!info || !info.ok) throw new Error((info && info.error) || 'Failed to read layer properties.');
+        if (info.mask) {
+          throw new Error('This clip has an Opacity Mask. Nest the clip first, then attach the Nest.');
+        }
+
+        if (!(info.nw > 4 && info.nh > 4) && info.mediaPath) {
+          const dims = await loadMediaImageSize(info.mediaPath);
+          if (dims) {
+            const sw0 = (info.seq && info.seq.w) || dims[0];
+            const sh0 = (info.seq && info.seq.h) || dims[1];
+            info.nw = dims[0];
+            info.nh = dims[1];
+            if (info.motion && info.motion.anchor) {
+              info.motion.anchor = [
+                (info.motion.anchor[0] / Math.max(1, sw0)) * dims[0],
+                (info.motion.anchor[1] / Math.max(1, sh0)) * dims[1],
+              ];
+            }
+          }
+        }
+        if (info.nw > 4) layer.nw = info.nw;
+        if (info.nh > 4) layer.nh = info.nh;
+        if (!state.origMotion[lk]) {
+          state.origMotion[lk] = info.motion;
+        }
+        cleanMotion = state.origMotion[lk] || info.motion;
+
+        const seqW0 = info.seq.w;
+        const seqH0 = info.seq.h;
+        const bgEnd = state.bg.endSec != null ? state.bg.endSec : bgStart + (state.solve.frames / (state.solve.fps || 30));
+        const lStart = (cInfo && cInfo.ok ? cInfo.startSec : info.startSec) || 0;
+        const lEnd = (cInfo && cInfo.ok ? cInfo.endSec : info.endSec) || bgEnd;
+        const lIn = (cInfo && cInfo.ok ? cInfo.inSec : info.inSec) || 0;
+        ovStart = Math.max(bgStart, lStart);
+        ovEnd = Math.min(bgEnd, lEnd);
+        ovIn = lIn + Math.max(0, ovStart - lStart);
+
+        const fpsSolve = state.solve.fps || 30;
+        const rawPos = typeof info.playhead === 'number' ? (info.playhead - bgStart) * fpsSolve : NaN;
+        const clampedPos = Number.isFinite(rawPos) ? Math.max(0, Math.min(state.solve.frames - 1, rawPos)) : NaN;
+        const frameAtPlayhead = Number.isFinite(clampedPos) ? slot.track.frames[Math.round(clampedPos)] : null;
+        refPos =
+          Number.isFinite(rawPos) &&
+          rawPos >= -0.5 &&
+          rawPos <= state.solve.frames - 0.5 &&
+          frameAtPlayhead &&
+          frameAtPlayhead.valid
+            ? clampedPos
+            : ((slot.target && slot.target.refFrame) || 0);
+
+        // Snapshot clean clip state for Undo before OT_resetMotion alters Motion for plane measurement
+        state.snapN += 1;
+        snapPath = path.join(state.workDir, `snap-${state.snapN}.json`);
+        await evalHost(`OT_snapshot(${layer.track}, ${layer.clip}, ${JSON.stringify(snapPath)})`, 15000);
+
+        const hasCrop = !!(info.cropv && info.cropv.some((v) => v > 0.1));
+        const useCachedClean = hasCustomTransform && Object.prototype.hasOwnProperty.call(state.cleanContent, lk);
+        if (placeMode === 'box') {
+          if (useCachedClean) {
+            content = state.cleanContent[lk];
+          } else if (mode === 'plane') {
+            if (kind !== 'text' && info.kind === 'video') {
+              if (hasCrop) {
+                const [cl, ct, cr, cb] = info.cropv;
+                content = [
+                  (cl / 100) * seqW0,
+                  (ct / 100) * seqH0,
+                  (1 - cr / 100) * seqW0,
+                  (1 - cb / 100) * seqH0,
+                ];
+              }
+            } else {
+              const lw = info.nw > 4 ? info.nw : seqW0;
+              const lh = info.nh > 4 ? info.nh : seqH0;
+              const curMo = info.motion || {};
+              const moChanged =
+                !curMo.pos ||
+                Math.abs(curMo.pos[0] - seqW0 * 0.5) > 1 ||
+                Math.abs(curMo.pos[1] - seqH0 * 0.5) > 1 ||
+                Math.abs((curMo.scale != null ? curMo.scale : 100) - 100) > 0.2 ||
+                Math.abs(curMo.rot || 0) > 0.1 ||
+                !curMo.anchor ||
+                Math.abs(curMo.anchor[0] - lw * 0.5) > 1 ||
+                Math.abs(curMo.anchor[1] - lh * 0.5) > 1;
+              if (moChanged) {
+                await evalHost(`OT_resetMotion(${layer.track}, ${layer.clip}, ${seqW0}, ${seqH0}, ${info.nw || 0}, ${info.nh || 0})`, 10000);
+              }
+              content = await measureLayerContent({ ...layer, startSec: lStart, endSec: lEnd });
+              if (content && kind !== 'text' && !hasCrop) {
+                const xL = (seqW0 - lw) * 0.5;
+                const yT = (seqH0 - lh) * 0.5;
+                const touchesEdge = content[0] <= 2 || content[1] <= 2 || content[2] >= seqW0 - 3 || content[3] >= seqH0 - 3;
+                const matchesLayerRect =
+                  Math.abs(content[0] - Math.max(0, xL)) <= 8 &&
+                  Math.abs(content[1] - Math.max(0, yT)) <= 8 &&
+                  Math.abs(content[2] - Math.min(seqW0, xL + lw)) <= 8 &&
+                  Math.abs(content[3] - Math.min(seqH0, yT + lh)) <= 8;
+                if (matchesLayerRect || ((info.nw > seqW0 || info.nh > seqH0) && touchesEdge)) {
+                  content = null;
+                }
+              }
+            }
+          } else if (kind === 'text' || info.kind !== 'video' || hasCrop) {
+            content = await measureLayerContent({ ...layer, startSec: lStart, endSec: lEnd });
+          }
+          if (!useCachedClean) state.cleanContent[lk] = content;
+        }
+
+        framing = await detectBgFraming();
+      }
+
+      const seqW = info.seq.w;
+      const seqH = info.seq.h;
+      const seqFps = info.seq.fps || state.solve.fps || 30;
+      const boxMotion = placeMode === 'box' ? info.motion : cleanMotion;
       const keyOpts = {
         seqW,
         seqH,
@@ -1776,13 +1856,13 @@
         analysisFps: state.solve.fps || seqFps,
         bgStart,
         ovStart: ovEnd > ovStart ? ovStart : bgStart,
-        ovEnd: ovEnd > ovStart ? ovEnd : bgEnd,
+        ovEnd: ovEnd > ovStart ? ovEnd : bgStart + (state.solve.frames / (state.solve.fps || 30)),
         ovIn,
         refPos,
         timeBase,
         clipStartSec: bgStart,
         mediaOffsetSec: ovIn,
-        motion: cleanMotion,
+        motion: boxMotion,
         content,
         spin: slot.rot[2] || 0,
       };
@@ -1824,17 +1904,40 @@
         });
         if (c1) c1 = c1.map((v, i) => (i % 2 === 0 ? framing.ox + v * framing.sx : framing.oy + v * framing.sy));
       }
+      if (OtLogic.thinKeys) {
+        keys = OtLogic.thinKeys(keys, isFast ? 0.35 : 0.2);
+      }
 
-      const payloadPath = path.join(state.workDir, `payload-${state.snapN}.json`);
+      const lwLayer = info.nw > 4 ? info.nw : seqW;
+      const lhLayer = info.nh > 4 ? info.nh : seqH;
+      const rawTA = anchor
+        ? anchor
+        : content
+          ? [0.5 * (content[0] + content[2]) - (seqW - lwLayer) * 0.5, 0.5 * (content[1] + content[3]) - (seqH - lhLayer) * 0.5]
+          : [lwLayer * 0.5, lhLayer * 0.5];
+      const transformAnchor = [
+        Math.max(0, Math.min(lwLayer, Number.isFinite(rawTA[0]) ? rawTA[0] : lwLayer * 0.5)),
+        Math.max(0, Math.min(lhLayer, Number.isFinite(rawTA[1]) ? rawTA[1] : lhLayer * 0.5)),
+      ];
+
+      const safeTransformOn = !!($('safeTransform') && $('safeTransform').checked);
+      if (safeTransformOn && info.nw > 4 && info.nh > 4 && (Math.abs(info.nw - seqW) > 4 || Math.abs(info.nh - seqH) > 4)) {
+        noteExtra += ' Safe Transform on a non-sequence-sized clip may pivot incorrectly in Premiere — Nest first or use Position, rotation & shadow.';
+      }
+      const payloadTag = canUseFast ? 'live' : `${state.snapN}`;
+      const payloadPath = path.join(state.workDir, `payload-${payloadTag}.json`);
       fs.writeFileSync(
         payloadPath,
         JSON.stringify({
           track: layer.track,
           clip: layer.clip,
           mode,
+          fast: !!canUseFast,
           keys,
           anchor,
           c1,
+          safeTransform: safeTransformOn,
+          transformAnchor,
           nw: info.nw || 0,
           nh: info.nh || 0,
           seq: { w: seqW, h: seqH },
@@ -1854,12 +1957,15 @@
 
       const shadowOn = $('shadowOn').checked;
       if (shadowOn || state.shadowed[lk]) {
-        const sKeys = shadowOn
+        let sKeys = shadowOn
           ? OtLogic.makeShadowKeys(slot.track, state.solve, keyOpts, keys, {
               ground: $('shadowMode').value === 'ground',
               frac: 0.05,
             })
           : [];
+        if (sKeys.length > 2 && OtLogic.thinKeys) {
+          sKeys = OtLogic.thinKeys(sKeys, 0.35);
+        }
         const shadowPath = path.join(state.workDir, 'shadow.json');
         fs.writeFileSync(
           shadowPath,
@@ -1873,22 +1979,122 @@
         state.shadowed[lk] = shadowOn;
       }
 
-      state.undo.push({ k: 'att', track: layer.track, clip: layer.clip, name: layer.name, mode, snap: snapPath, payload: payloadPath });
-      if (state.undo.length > 60) state.undo.shift();
+      state.attachCache = {
+        lk,
+        kind,
+        mode,
+        placeMode,
+        timeBase,
+        bgStart,
+        frames: state.solve.frames,
+        hasCustomTransform,
+        info,
+        cInfo,
+        cleanMotion,
+        ovStart,
+        ovEnd,
+        ovIn,
+        refPos,
+        snapPath,
+        content,
+        framing,
+      };
+
+      const undoItem = { k: 'att', track: layer.track, clip: layer.clip, name: layer.name, mode, snap: snapPath, payload: payloadPath };
+      const topUndo = state.undo[state.undo.length - 1];
+      if (canUseFast && topUndo && topUndo.k === 'att' && topUndo.track === layer.track && topUndo.clip === layer.clip && topUndo.mode === mode) {
+        state.undo[state.undo.length - 1] = undoItem;
+      } else {
+        state.undo.push(undoItem);
+        if (state.undo.length > 60) state.undo.shift();
+      }
       state.redo = [];
 
       slot.attached = layer.name;
       renderTargetsBar();
-      if (noteExtra) log(`Attach note:${noteExtra}`);
+      if (noteExtra && !canUseFast) log(`Attach note:${noteExtra}`);
     } catch (e) {
+      state.attachCache = null;
       window.otMediaErrors.show(e.message);
       log(`Attach error: ${e.message}`);
     }
     state.busy = false;
     updateButtons();
+    if (state.livePending) {
+      state.livePending = false;
+      scheduleLiveUpdate();
+    }
+  }
+
+  function snapXform(slot) {
+    return {
+      off: slot.off.slice(),
+      rot: slot.rot.slice(),
+      size: slot.size,
+      smooth: slot.smooth,
+      stand: !!slot.stand,
+    };
+  }
+
+  function xformEqual(a, b) {
+    if (!a || !b) return false;
+    return (
+      Math.abs(a.off[0] - b.off[0]) < 1e-4 &&
+      Math.abs(a.off[1] - b.off[1]) < 1e-4 &&
+      Math.abs(a.off[2] - b.off[2]) < 1e-4 &&
+      Math.abs(a.rot[0] - b.rot[0]) < 1e-4 &&
+      Math.abs(a.rot[1] - b.rot[1]) < 1e-4 &&
+      Math.abs(a.rot[2] - b.rot[2]) < 1e-4 &&
+      Math.abs(a.size - b.size) < 1e-4 &&
+      a.smooth === b.smooth &&
+      !!a.stand === !!b.stand
+    );
+  }
+
+  function pushXformUndo(before, slotIdx = state.active) {
+    const slot = state.tracks[slotIdx];
+    if (!slot || !before || xformEqual(before, snapXform(slot))) return;
+    state.undo.push({ k: 'xform', slotIdx, xf: before });
+    if (state.undo.length > 60) state.undo.shift();
+    state.redo = [];
+    updateButtons();
+  }
+
+  let xformUndoTimer = 0;
+  let xformUndoBefore = null;
+  function noteXformBeforeEdit() {
+    if (!xformUndoBefore) {
+      xformUndoBefore = { slotIdx: state.active, xf: snapXform(activeSlot()) };
+    }
+    clearTimeout(xformUndoTimer);
+    xformUndoTimer = setTimeout(() => {
+      if (xformUndoBefore) {
+        pushXformUndo(xformUndoBefore.xf, xformUndoBefore.slotIdx);
+        xformUndoBefore = null;
+      }
+    }, 450);
+  }
+
+  function flushPendingXformUndo() {
+    if (xformUndoBefore) {
+      clearTimeout(xformUndoTimer);
+      pushXformUndo(xformUndoBefore.xf, xformUndoBefore.slotIdx);
+      xformUndoBefore = null;
+    }
+  }
+
+  function applyXform(slot, xf) {
+    slot.off = xf.off.slice();
+    slot.rot = xf.rot.slice();
+    slot.size = xf.size;
+    slot.smooth = xf.smooth;
+    slot.stand = !!xf.stand;
+    syncTargetToUI();
+    rebuildTrack(false, true);
   }
 
   async function doUndo() {
+    flushPendingXformUndo();
     if (state.poly && state.poly.length) {
       state.poly.pop();
       if (!state.poly.length) state.poly = null;
@@ -1898,6 +2104,14 @@
     }
     if (!state.undo.length || state.busy) return;
     const item = state.undo.pop();
+    if (item.k === 'xform') {
+      state.active = item.slotIdx;
+      const slot = activeSlot();
+      state.redo.push({ k: 'xform', slotIdx: item.slotIdx, xf: snapXform(slot) });
+      applyXform(slot, item.xf);
+      renderTargetsBar();
+      return;
+    }
     if (item.k === 'att') {
       state.busy = true;
       updateButtons();
@@ -1905,6 +2119,7 @@
         await evalHost(`OT_restore(${JSON.stringify(item.snap)})`, 30000);
         state.redo.push(item);
         activeSlot().attached = null;
+        state.attachCache = null;
         renderTargetsBar();
       } catch (e) {
         window.otMediaErrors.show(`Undo failed: ${e.message}`);
@@ -1919,8 +2134,17 @@
   }
 
   async function doRedo() {
+    flushPendingXformUndo();
     if (!state.redo.length || state.busy) return;
     const item = state.redo.pop();
+    if (item.k === 'xform') {
+      state.active = item.slotIdx;
+      const slot = activeSlot();
+      state.undo.push({ k: 'xform', slotIdx: item.slotIdx, xf: snapXform(slot) });
+      applyXform(slot, item.xf);
+      renderTargetsBar();
+      return;
+    }
     if (item.k === 'att') {
       state.busy = true;
       updateButtons();
@@ -2128,6 +2352,7 @@
         btn.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         activeSlot().kindAuto = false;
+        state.attachCache = null;
         const targetMode = btn.dataset.k === 'text' ? 'stick' : 'plane';
         document.querySelectorAll('#modeSeg .seg').forEach((m) => {
           m.classList.toggle('active', m.dataset.mode === targetMode);
@@ -2139,6 +2364,7 @@
       btn.onclick = () => {
         btn.parentElement.querySelectorAll('.seg').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
+        state.attachCache = null;
       };
     });
 
@@ -2169,19 +2395,24 @@
       drawCanvas();
     };
 
-    wireScrubNumeric($('pxN'), (v) => { activeSlot().off[0] = v; rebuildTrack(false, false); });
-    wireScrubNumeric($('pyN'), (v) => { activeSlot().off[1] = v; rebuildTrack(false, false); });
-    wireScrubNumeric($('pzN'), (v) => { activeSlot().off[2] = v; rebuildTrack(false, false); });
-    wireScrubNumeric($('rxN'), (v) => { activeSlot().rot[0] = v; rebuildTrack(false, false); });
-    wireScrubNumeric($('ryN'), (v) => { activeSlot().rot[1] = v; rebuildTrack(false, false); });
-    wireScrubNumeric($('spinN'), (v) => { activeSlot().rot[2] = v; rebuildTrack(false, false); });
+    wireScrubNumeric($('pxN'), (v) => { noteXformBeforeEdit(); activeSlot().off[0] = v; rebuildTrack(false, true); });
+    wireScrubNumeric($('pyN'), (v) => { noteXformBeforeEdit(); activeSlot().off[1] = v; rebuildTrack(false, true); });
+    wireScrubNumeric($('pzN'), (v) => { noteXformBeforeEdit(); activeSlot().off[2] = v; rebuildTrack(false, true); });
+    wireScrubNumeric($('rxN'), (v) => { noteXformBeforeEdit(); activeSlot().rot[0] = v; rebuildTrack(false, true); });
+    wireScrubNumeric($('ryN'), (v) => { noteXformBeforeEdit(); activeSlot().rot[1] = v; rebuildTrack(false, true); });
+    wireScrubNumeric($('spinN'), (v) => { noteXformBeforeEdit(); activeSlot().rot[2] = v; rebuildTrack(false, true); });
+    if ($('shadowOn')) $('shadowOn').addEventListener('change', scheduleLiveUpdate);
+    if ($('shadowMode')) $('shadowMode').addEventListener('change', scheduleLiveUpdate);
+    if ($('shadowOp')) $('shadowOp').addEventListener('change', scheduleLiveUpdate);
 
     $('size').oninput = (e) => {
+      noteXformBeforeEdit();
       activeSlot().size = parseFloat(e.target.value) || 28;
       $('sizeN').value = Math.round(activeSlot().size);
       rebuildTrack(false, true);
     };
     $('sizeN').onchange = (e) => {
+      noteXformBeforeEdit();
       const cap = 200;
       activeSlot().size = Math.max(4, Math.min(cap, parseFloat(e.target.value) || 28));
       $('size').value = activeSlot().size;
@@ -2189,6 +2420,7 @@
     };
     $('sizeN').addEventListener('wheel', (e) => {
       e.preventDefault();
+      noteXformBeforeEdit();
       const cap = 200;
       const step = e.shiftKey ? 1 : 2;
       const next = Math.max(4, Math.min(cap, Math.round((activeSlot().size || 28) + (e.deltaY < 0 ? step : -step))));
@@ -2260,7 +2492,10 @@
       applySelState(null, true);
     };
 
-    $('btnRefreshLayers').onclick = refreshLayers;
+    $('btnRefreshLayers').onclick = () => { state.cleanContent = {}; state.attachCache = null; refreshLayers(); };
+    $('layerSel').addEventListener('mousedown', () => {
+      if (state.screen === 'screenPlace' && !state.busy && !state.child) refreshLayers();
+    });
     $('layerSel').onchange = () => {
       const val = $('layerSel').value;
       const l = state.layers.find((x) => layerKey(x) === val) || null;
@@ -2272,6 +2507,12 @@
       try {
         const res = await evalHost(`OT_clear(${state.layer.track}, ${state.layer.clip})`, 20000);
         if (!res.ok) window.otMediaErrors.show(res.error);
+        else {
+          activeSlot().attached = null;
+          state.attachCache = null;
+          delete state.cleanContent[layerKey(state.layer)];
+          renderTargetsBar();
+        }
       } catch (error) {
         window.otMediaErrors.show(error.message);
       }
@@ -2321,17 +2562,23 @@
 
     // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
       if (state.screen !== 'screenPlace') return;
       const k = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && k === 'z') {
+      const isMod = e.ctrlKey || e.metaKey;
+      const isTextField = e.target && (e.target.tagName === 'SELECT' || (e.target.tagName === 'INPUT' && e.target.type !== 'range' && e.target.type !== 'number'));
+      if (isMod && k === 'z' && !isTextField) {
         e.preventDefault();
         if (e.shiftKey) doRedo();
         else doUndo();
-      } else if ((e.ctrlKey || e.metaKey) && k === 'y') {
+        return;
+      }
+      if (isMod && k === 'y' && !isTextField) {
         e.preventDefault();
         doRedo();
-      } else if (k === 'w') {
+        return;
+      }
+      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
+      if (k === 'w') {
         document.querySelector('#gizmoSeg [data-giz="move"]')?.click();
       } else if (k === 'e') {
         document.querySelector('#gizmoSeg [data-giz="rot"]')?.click();
@@ -2547,24 +2794,31 @@
       } else if (state.drag.mode === 'rotRing') {
         const slot = activeSlot();
         const ri = state.drag.rotIdx;
-        const lim = ri === 2 ? 180 : 90;
-        let delta = (e.clientX - state.drag.sx) * 0.6;
+        const dx = e.clientX - state.drag.sx;
+        const dy = e.clientY - state.drag.sy;
+        let delta = (ri === 0 ? -dy : dx) * 0.75;
         if (ri === 2 && state.drag.cPt) {
           const r = canvas.getBoundingClientRect();
           const curMx = (e.clientX - r.left) * (state.drag.pxToCvX || 1);
           const curMy = (e.clientY - r.top) * (state.drag.pxToCvY || 1);
-          const a0 = Math.atan2(state.drag.smy - state.drag.cPt[1], state.drag.smx - state.drag.cPt[0]);
-          const a1 = Math.atan2(curMy - state.drag.cPt[1], curMx - state.drag.cPt[0]);
-          let dAng = ((a1 - a0) * 180) / Math.PI;
-          while (dAng > 180) dAng -= 360;
-          while (dAng < -180) dAng += 360;
-          delta = dAng;
+          const rad0 = Math.hypot(state.drag.smx - state.drag.cPt[0], state.drag.smy - state.drag.cPt[1]);
+          if (rad0 > 6) {
+            const a0 = Math.atan2(state.drag.smy - state.drag.cPt[1], state.drag.smx - state.drag.cPt[0]);
+            const a1 = Math.atan2(curMy - state.drag.cPt[1], curMx - state.drag.cPt[0]);
+            let dAng = ((a1 - a0) * 180) / Math.PI;
+            while (dAng > 180) dAng -= 360;
+            while (dAng < -180) dAng += 360;
+            delta = dAng;
+          }
         } else if (state.drag.tan2d) {
           const [tx, ty] = state.drag.tan2d;
           const tl = Math.hypot(tx, ty);
-          if (tl > 1) delta = (((e.clientX - state.drag.sx) * tx + (e.clientY - state.drag.sy) * ty) / tl) * 0.6;
+          if (tl > 1) delta = ((dx * tx + dy * ty) / tl) * 0.85;
         }
-        slot.rot[ri] = Math.max(-lim, Math.min(lim, Math.round(state.drag.rot0[ri] + delta)));
+        let nextAng = Math.round(state.drag.rot0[ri] + delta);
+        while (nextAng > 180) nextAng -= 360;
+        while (nextAng < -180) nextAng += 360;
+        slot.rot[ri] = nextAng;
         syncTargetToUI();
         rebuildTrack(false, false);
       } else if (state.drag.mode === 'corner') {
@@ -2604,10 +2858,23 @@
         drawCanvas();
         return;
       }
+      const drag = state.drag;
+      const wasPan = drag.mode === 'pan';
       state.drag = null;
       state.hoverGiz = null;
+      if (!wasPan && drag.off0 && drag.rot0) {
+        const slot = activeSlot();
+        pushXformUndo({
+          off: drag.off0,
+          rot: drag.rot0,
+          size: drag.size0,
+          smooth: slot.smooth,
+          stand: !!slot.stand,
+        });
+      }
       updateCanvasCursor($('view'));
       drawCanvas();
+      if (!wasPan) scheduleLiveUpdate();
     });
   }
 
@@ -2682,9 +2949,6 @@
     if (!forceLoad && state.polling) return;
     state.polling = true;
     try {
-      if (state.screen === 'screenPlace') {
-        await refreshLayers();
-      }
       const sel = await evalHost(`OT_getSelection(${forceLoad ? 'true' : 'false'})`, 5000);
       state.hostOk = true;
 
@@ -2793,7 +3057,7 @@
     installExtensionGuards();
     wireUI();
     const prefs = window.otPreferences;
-    prefs.bindFields(['lensSearch', 'showPts', 'shadowOn', 'shadowMode', 'shadowOp',
+    prefs.bindFields(['lensSearch', 'showPts', 'liveUpd', 'safeTransform', 'shadowOn', 'shadowMode', 'shadowOp',
       'ignScope', 'placeMode', 'timeBase', 'hideBehindCam']);
     for (const [id, key] of Object.entries({
       qPills: 'q', gizmoSeg: 'giz', methodPills: 'm',
@@ -2824,12 +3088,6 @@
     } catch (_) {
       log('Premiere host not connected (standalone preview).');
     }
-    pollPremiere(false);
-    setInterval(() => {
-      if (!document.hidden) pollPremiere(false);
-    }, 800);
-    window.addEventListener('focus', () => pollPremiere(false));
-    document.addEventListener('mouseenter', () => pollPremiere(false));
     window.otCanReload = () => !state.busy && !state.child && !state.sel && !state.bg &&
       (state.screen === 'screenIdle' || state.screen === 'screen2') &&
       (!tracker2Panel || !tracker2Panel.hasWork());

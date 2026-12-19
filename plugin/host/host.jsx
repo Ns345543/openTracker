@@ -574,7 +574,44 @@ function OT_getLayerInfo(trackIdx, clipIdx) {
   });
 }
 
-// ---- Premiere Keyframe Helpers (Numeric seconds) ----
+function OT_fastClearKeys(prop, resetVal) {
+  if (!prop) return;
+  try {
+    if (prop.isTimeVarying && prop.isTimeVarying()) {
+      prop.setTimeVarying(false);
+    }
+    var stillTv = false;
+    try { stillTv = !!(prop.isTimeVarying && prop.isTimeVarying()); } catch (e0) {}
+    if (!stillTv && prop.getKeys) {
+      var rem = null;
+      try { rem = prop.getKeys(); } catch (e1) {}
+      if (rem && rem.length > 0) {
+        OT_clearPropKeys(prop, resetVal);
+        return;
+      }
+    } else if (stillTv) {
+      OT_clearPropKeys(prop, resetVal);
+      return;
+    }
+    if (resetVal !== undefined) prop.setValue(resetVal, true);
+  } catch (e) {
+    OT_clearPropKeys(prop, resetVal);
+  }
+}
+
+function OT_writeKeyFast(prop, tm, tSec, val, updateUI) {
+  try {
+    var time = new Time();
+    time.seconds = tSec;
+    var a = prop.addKey(time);
+    var w = prop.setValueAtKey(time, val, !!updateUI);
+    if (typeof a !== 'number' || a === 0) {
+      if (typeof w !== 'number' || w === 0) return;
+    }
+  } catch (e1) {}
+  OT_addKey(prop, tSec);
+  OT_setKey(prop, tSec, val);
+}
 function OT_tsec(k) {
   return typeof k === 'number' ? k : k.seconds;
 }
@@ -756,6 +793,117 @@ function OT_cpNeutralComp(cp, cl, seq) {
   }
 }
 
+function OT_findPreTransform(cl) {
+  var firstCp = cl.components.numItems;
+  var tr = null;
+  for (var i = 0; i < cl.components.numItems; i++) {
+    var dn = String(cl.components[i].displayName || '');
+    if (dn === 'Corner Pin' && i < firstCp) firstCp = i;
+    if (dn === 'Transform' && !tr && i < firstCp) tr = cl.components[i];
+  }
+  return tr;
+}
+
+function OT_isTransformDirty(comp, lw, lh) {
+  if (!comp) return false;
+  var posP = OT_findProp(comp, 'Position');
+  var ancP = OT_findProp(comp, 'Anchor Point');
+  var scP = OT_findProp(comp, 'Scale Height') || OT_findProp(comp, 'Scale');
+  var rotP = OT_findProp(comp, 'Rotation');
+  var swP = OT_findProp(comp, 'Scale Width');
+  try {
+    if (scP) {
+      var sv = Number(scP.getValue());
+      if (Math.abs(sv - 1) > 0.002 && Math.abs(sv - 100) > 0.15) return true;
+    }
+    if (swP) {
+      var swv = Number(swP.getValue());
+      if (Math.abs(swv - 1) > 0.002 && Math.abs(swv - 100) > 0.15) return true;
+    }
+    if (rotP && Math.abs(Number(rotP.getValue())) > 0.1) return true;
+    if (posP && ancP) {
+      var pv = posP.getValue(), av = ancP.getValue();
+      var pPx = (Math.abs(pv[0]) > 2 || Math.abs(pv[1]) > 2) ? [pv[0], pv[1]] : [pv[0] * lw, pv[1] * lh];
+      var aPx = (Math.abs(av[0]) > 2 || Math.abs(av[1]) > 2) ? [av[0], av[1]] : [av[0] * lw, av[1] * lh];
+      if (Math.abs(pPx[0] - aPx[0]) > 1.5 || Math.abs(pPx[1] - aPx[1]) > 1.5) return true;
+    }
+  } catch (eTD) {}
+  return false;
+}
+
+function OT_initTransformComp(comp, lw, lh, ax, ay, resetScale) {
+  if (!comp) return;
+  var posP = OT_findProp(comp, 'Position');
+  var ancP = OT_findProp(comp, 'Anchor Point');
+  var scP = OT_findProp(comp, 'Scale Height') || OT_findProp(comp, 'Scale');
+  var swP = OT_findProp(comp, 'Scale Width');
+  var rotP = OT_findProp(comp, 'Rotation');
+  if (resetScale) {
+    if (scP) {
+      var curSc = Number(scP.getValue());
+      OT_fastClearKeys(scP, Math.abs(curSc) <= 12 ? 1 : 100);
+    }
+    if (swP) {
+      var curSw = Number(swP.getValue());
+      OT_fastClearKeys(swP, Math.abs(curSw) <= 12 ? 1 : 100);
+    }
+  }
+  if (rotP) OT_fastClearKeys(rotP, 0);
+  var cax = Math.max(0, Math.min(lw, ax));
+  var cay = Math.max(0, Math.min(lh, ay));
+  var skipCenter = Math.abs(cax / lw - 0.5) < 0.005 && Math.abs(cay / lh - 0.5) < 0.005;
+  if (ancP) {
+    var cav = ancP.getValue();
+    var aPx = cav && cav.length >= 2 && (Math.abs(cav[0]) > 2 || Math.abs(cav[1]) > 2);
+    if (!skipCenter || resetScale) OT_fastClearKeys(ancP, aPx ? [cax, cay] : [cax / lw, cay / lh]);
+  }
+  if (posP) {
+    var cpv = posP.getValue();
+    var pPx = cpv && cpv.length >= 2 && (Math.abs(cpv[0]) > 2 || Math.abs(cpv[1]) > 2);
+    if (!skipCenter || resetScale) OT_fastClearKeys(posP, pPx ? [cax, cay] : [cax / lw, cay / lh]);
+  }
+}
+
+function OT_ensureSafeTransform(trackIdx, clipIdx, lw, lh, ax, ay, requireBeforeCp) {
+  var ref = OT_clipAt(trackIdx, clipIdx);
+  if (ref.err) return { ok: false, hasTransform: false };
+  var cl = ref.clip;
+  var existingPre = OT_findPreTransform(cl);
+  if (existingPre) {
+    return { ok: true, added: false, hasTransform: true, preserved: true };
+  }
+  if (requireBeforeCp && OT_findComps(cl, 'Corner Pin').length > 0) {
+    try {
+      var qRm = OT_qeTrackItem(trackIdx, clipIdx);
+      if (qRm && typeof qRm.numComponents === 'number' && qRm.getComponentAt) {
+        for (var qi = qRm.numComponents - 1; qi >= 0; qi--) {
+          var qc = qRm.getComponentAt(qi);
+          if (qc && qc.name === 'Corner Pin' && typeof qc.remove === 'function') {
+            qc.remove();
+          }
+        }
+      }
+    } catch (eRm) {}
+    if (OT_findComps(cl, 'Corner Pin').length > 0) {
+      return { ok: true, added: false, hasTransform: false };
+    }
+  }
+  try {
+    var qItem = OT_qeTrackItem(trackIdx, clipIdx);
+    var fx = qe.project.getVideoEffectByName('Transform');
+    if (!qItem || !fx) return { ok: true, added: false, hasTransform: false };
+    var beforeCount = OT_findComps(cl, 'Transform').length;
+    qItem.addVideoEffect(fx);
+    var allTr = OT_findComps(cl, 'Transform');
+    if (allTr.length > beforeCount) {
+      var added = allTr[allTr.length - 1];
+      OT_initTransformComp(added, lw, lh, ax, ay);
+      return { ok: true, added: true, hasTransform: true };
+    }
+  } catch (eST) {}
+  return { ok: true, added: false, hasTransform: false };
+}
+
 function OT_tetherState(trackIdx, clipIdx) {
   try {
     var ref = OT_clipAt(trackIdx, clipIdx);
@@ -766,6 +914,7 @@ function OT_tetherState(trackIdx, clipIdx) {
     var nw = ns[0] > 4 ? ns[0] : si.w;
     var nh = ns[1] > 4 ? ns[1] : si.h;
 
+    var preTr = OT_findPreTransform(cl);
     var out = {
       ok: true,
       dirty: false,
@@ -773,6 +922,8 @@ function OT_tetherState(trackIdx, clipIdx) {
       cpKeyed: false,
       cpOff: false,
       motionKeyed: false,
+      hasSafeTransform: !!preTr,
+      transformDirty: OT_isTransformDirty(preTr, nw, nh),
       nw: ns[0],
       nh: ns[1],
       mediaPath: OT_innerSource(cl.projectItem, 0)
@@ -839,6 +990,41 @@ function OT_neutralize(trackIdx, clipIdx) {
   }
 }
 
+function OT_isMotionDirty(cl, sw, sh, nw, nh) {
+  var mo = OT_findComp(cl, 'Motion');
+  if (!mo) return false;
+  try {
+    var posP = OT_findProp(mo, 'Position');
+    var scP = OT_findProp(mo, 'Scale');
+    var rotP = OT_findProp(mo, 'Rotation');
+    var ancP = OT_findProp(mo, 'Anchor Point');
+    if (posP && posP.isTimeVarying && posP.isTimeVarying()) return true;
+    if (scP && scP.isTimeVarying && scP.isTimeVarying()) return true;
+    if (rotP && rotP.isTimeVarying && rotP.isTimeVarying()) return true;
+    if (ancP && ancP.isTimeVarying && ancP.isTimeVarying()) return true;
+    if (scP && Math.abs(Number(scP.getValue()) - 100) > 0.15) return true;
+    if (rotP && Math.abs(Number(rotP.getValue())) > 0.1) return true;
+    if (posP) {
+      var pv = posP.getValue();
+      var pPx = Math.abs(pv[0]) > 2 || Math.abs(pv[1]) > 2;
+      var tx = pPx ? sw * 0.5 : 0.5, ty = pPx ? sh * 0.5 : 0.5;
+      var tol = pPx ? 1.5 : 0.002;
+      if (Math.abs(pv[0] - tx) > tol || Math.abs(pv[1] - ty) > tol) return true;
+    }
+    if (ancP) {
+      var av = ancP.getValue();
+      var aPx = Math.abs(av[0]) > 2 || Math.abs(av[1]) > 2;
+      var lw = nw > 4 ? nw : sw, lh = nh > 4 ? nh : sh;
+      var ax = aPx ? lw * 0.5 : 0.5, ay = aPx ? lh * 0.5 : 0.5;
+      var atol = aPx ? 1.5 : 0.002;
+      if (Math.abs(av[0] - ax) > atol || Math.abs(av[1] - ay) > atol) return true;
+    }
+  } catch (eMD) {
+    return true;
+  }
+  return false;
+}
+
 function OT_resetMotion(trackIdx, clipIdx, sw, sh, nw, nh) {
   var ref = OT_clipAt(trackIdx, clipIdx);
   if (ref.err) return OT_res({ ok: false, error: ref.err });
@@ -883,6 +1069,17 @@ function OT_clear(trackIdx, clipIdx) {
   OT_resetAllCornerPins(trackIdx, clipIdx);
   var ref = OT_clipAt(trackIdx, clipIdx);
   if (!ref.err) {
+    var si = OT_seqInfo(ref.seq);
+    var ns = OT_nativeSize(ref.clip);
+    var lw = ns[0] > 4 ? ns[0] : si.w;
+    var lh = ns[1] > 4 ? ns[1] : si.h;
+    var preTr = OT_findPreTransform(ref.clip);
+    if (preTr) {
+      var posP = OT_findProp(preTr, 'Position');
+      var isTv = false;
+      try { isTv = !!(posP && posP.isTimeVarying()); } catch (eC) {}
+      if (!isTv) OT_initTransformComp(preTr, lw, lh, lw * 0.5, lh * 0.5, true);
+    }
     var opProp = OT_findProp(OT_findComp(ref.clip, 'Opacity'), 'Opacity');
     OT_clearPropKeys(opProp, 100);
   }
@@ -954,6 +1151,11 @@ function OT_applyPlane(payloadPath) {
     var need = p.c1 ? 2 : 1;
     var existing = OT_findComps(item, 'Corner Pin');
     var fresh = existing.length === 0;
+    var initW = p.nw > 4 ? p.nw : sw;
+    var initH = p.nh > 4 ? p.nh : sh;
+    var tx = (p.transformAnchor && p.transformAnchor.length >= 2) ? p.transformAnchor[0] : initW * 0.5;
+    var ty = (p.transformAnchor && p.transformAnchor.length >= 2) ? p.transformAnchor[1] : initH * 0.5;
+    var safeTrRes = p.safeTransform ? OT_ensureSafeTransform(p.track, p.clip, initW, initH, tx, ty, true) : { hasTransform: !!OT_findPreTransform(item) };
     var cps = OT_ensureCornerPins(p.track, p.clip, need);
     if (cps.length < need) {
       return OT_res({ ok: false, error: 'Could not add Corner Pin effect via QE DOM (is Premiere set to English?).' });
@@ -985,16 +1187,18 @@ function OT_applyPlane(payloadPath) {
       nh = sh;
     }
 
-    if (!p.channels) OT_resetMotion(p.track, p.clip, sw, sh, nw, nh);
+    if (!p.channels && !(p.fast && !fresh && !OT_isMotionDirty(item, sw, sh, nw, nh))) {
+      OT_resetMotion(p.track, p.clip, sw, sh, nw, nh);
+    }
     for (var j = 0; j < cps.length - 1; j++) {
-      OT_cpNeutralComp(cps[j], item, ref.seq);
+      if (!(p.fast && p.c1 && j === 0)) OT_cpNeutralComp(cps[j], item, ref.seq);
     }
 
     // Clear stale keyframes on main Corner Pin before applying fresh attach keys
-    OT_clearPropKeys(pUL, pixels ? [0, 0] : [0, 0]);
-    OT_clearPropKeys(pUR, pixels ? [nw, 0] : [1, 0]);
-    OT_clearPropKeys(pLR, pixels ? [nw, nh] : [1, 1]);
-    OT_clearPropKeys(pLL, pixels ? [0, nh] : [0, 1]);
+    OT_fastClearKeys(pUL, pixels ? [0, 0] : [0, 0]);
+    OT_fastClearKeys(pUR, pixels ? [nw, 0] : [1, 0]);
+    OT_fastClearKeys(pLR, pixels ? [nw, nh] : [1, 1]);
+    OT_fastClearKeys(pLL, pixels ? [0, nh] : [0, 1]);
 
     function cl(v, lim) {
       return Math.max(-lim, Math.min(lim, v));
@@ -1007,10 +1211,10 @@ function OT_applyPlane(payloadPath) {
 
     if (p.c1) {
       var cp0 = cps[0];
-      OT_clearPropKeys(OT_findProp(cp0, 'Upper Left'), mapPx(p.c1[0], p.c1[1]));
-      OT_clearPropKeys(OT_findProp(cp0, 'Upper Right'), mapPx(p.c1[2], p.c1[3]));
-      OT_clearPropKeys(OT_findProp(cp0, 'Lower Right'), mapPx(p.c1[4], p.c1[5]));
-      OT_clearPropKeys(OT_findProp(cp0, 'Lower Left'), mapPx(p.c1[6], p.c1[7]));
+      OT_fastClearKeys(OT_findProp(cp0, 'Upper Left'), mapPx(p.c1[0], p.c1[1]));
+      OT_fastClearKeys(OT_findProp(cp0, 'Upper Right'), mapPx(p.c1[2], p.c1[3]));
+      OT_fastClearKeys(OT_findProp(cp0, 'Lower Right'), mapPx(p.c1[4], p.c1[5]));
+      OT_fastClearKeys(OT_findProp(cp0, 'Lower Left'), mapPx(p.c1[6], p.c1[7]));
     }
 
     pUL.setTimeVarying(true);
@@ -1024,38 +1228,47 @@ function OT_applyPlane(payloadPath) {
         if (p.keys[hi].hide) { hasOpFade = true; break; }
       }
     }
-    var opProp = (p.touchOpacity && hasOpFade && p.opOwn) ? OT_findProp(OT_findComp(item, 'Opacity'), 'Opacity') : null;
+    var opComp = OT_findComp(item, 'Opacity');
+    var opPropAll = p.opOwn && opComp ? OT_findProp(opComp, 'Opacity') : null;
+    var opProp = (p.touchOpacity && hasOpFade && opPropAll) ? opPropAll : null;
     if (opProp) {
-      OT_clearPropKeys(opProp, p.opBase != null ? p.opBase : 100);
+      OT_fastClearKeys(opProp, p.opBase != null ? p.opBase : 100);
       opProp.setTimeVarying(true);
+    } else if (opPropAll) {
+      try {
+        if (opPropAll.isTimeVarying && opPropAll.isTimeVarying()) {
+          OT_fastClearKeys(opPropAll, p.opBase != null ? p.opBase : 100);
+        }
+      } catch (eOpC) {}
     }
 
+    var tm = null;
+    try { tm = new Time(); } catch (eTm) {}
     var prevHide = null;
     for (var i = 0; i < p.keys.length; i++) {
       var k = p.keys[i];
-      if(p.channels){
-        var refreshUI=i===p.keys.length-1;
-        OT_writeTrackingKey(pUL,k.t,mapPx(k.c[0],k.c[1]),refreshUI);
-        OT_writeTrackingKey(pUR,k.t,mapPx(k.c[2],k.c[3]),refreshUI);
-        OT_writeTrackingKey(pLR,k.t,mapPx(k.c[4],k.c[5]),refreshUI);
-        OT_writeTrackingKey(pLL,k.t,mapPx(k.c[6],k.c[7]),refreshUI);
-      }else{
-        OT_addKey(pUL, k.t); OT_setKey(pUL, k.t, mapPx(k.c[0], k.c[1]));
-        OT_addKey(pUR, k.t); OT_setKey(pUR, k.t, mapPx(k.c[2], k.c[3]));
-        OT_addKey(pLR, k.t); OT_setKey(pLR, k.t, mapPx(k.c[4], k.c[5]));
-        OT_addKey(pLL, k.t); OT_setKey(pLL, k.t, mapPx(k.c[6], k.c[7]));
+      var refreshUI = i === p.keys.length - 1;
+      if (p.channels) {
+        OT_writeTrackingKey(pUL, k.t, mapPx(k.c[0], k.c[1]), refreshUI);
+        OT_writeTrackingKey(pUR, k.t, mapPx(k.c[2], k.c[3]), refreshUI);
+        OT_writeTrackingKey(pLR, k.t, mapPx(k.c[4], k.c[5]), refreshUI);
+        OT_writeTrackingKey(pLL, k.t, mapPx(k.c[6], k.c[7]), refreshUI);
+      } else {
+        OT_writeKeyFast(pUL, tm, k.t, mapPx(k.c[0], k.c[1]), refreshUI);
+        OT_writeKeyFast(pUR, tm, k.t, mapPx(k.c[2], k.c[3]), refreshUI);
+        OT_writeKeyFast(pLR, tm, k.t, mapPx(k.c[4], k.c[5]), refreshUI);
+        OT_writeKeyFast(pLL, tm, k.t, mapPx(k.c[6], k.c[7]), refreshUI);
       }
       if (opProp) {
         var curHide = !!k.hide;
-        if (prevHide === null || curHide !== prevHide || i === p.keys.length - 1) {
-          OT_addKey(opProp, k.t);
-          OT_setKey(opProp, k.t, curHide ? 0 : (p.opBase != null ? p.opBase : 100));
+        if (prevHide === null || curHide !== prevHide || refreshUI) {
+          OT_writeKeyFast(opProp, tm, k.t, curHide ? 0 : (p.opBase != null ? p.opBase : 100), refreshUI);
         }
         prevHide = curHide;
       }
     }
 
-    return OT_res({ ok: true, keys: p.keys.length, units: pixels ? 'pixels' : 'normalised', layer: [nw, nh] });
+    return OT_res({ ok: true, keys: p.keys.length, units: pixels ? 'pixels' : 'normalised', layer: [nw, nh], hasSafeTransform: !!(safeTrRes && safeTrRes.hasTransform) });
   } catch (e) {
     return OT_res({ ok: false, error: String(e) });
   }
@@ -1207,6 +1420,9 @@ function OT_applyPoint(payloadPath) {
     var sh = (p.seq && p.seq.h) || si.h;
     var lw = p.nw > 4 ? p.nw : sw;
     var lh = p.nh > 4 ? p.nh : sh;
+    var tx = (p.transformAnchor && p.transformAnchor.length >= 2) ? p.transformAnchor[0] : lw * 0.5;
+    var ty = (p.transformAnchor && p.transformAnchor.length >= 2) ? p.transformAnchor[1] : lh * 0.5;
+    var safeTrRes = p.safeTransform ? OT_ensureSafeTransform(p.track, p.clip, lw, lh, tx, ty, false) : { hasTransform: !!OT_findPreTransform(ref.clip) };
     OT_resetAllCornerPins(p.track, p.clip);
 
     var motion = OT_findComp(ref.clip, 'Motion');
@@ -1225,15 +1441,15 @@ function OT_applyPoint(payloadPath) {
     if (p.anchor && anchorProp) {
       var curAnc = anchorProp.getValue();
       var ancPixels = Math.abs(curAnc[0]) > 2 || Math.abs(curAnc[1]) > 2;
-      OT_clearPropKeys(
+      OT_fastClearKeys(
         anchorProp,
         ancPixels ? [p.anchor[0], p.anchor[1]] : [p.anchor[0] / lw, p.anchor[1] / lh]
       );
     }
 
-    OT_clearPropKeys(posProp);
-    OT_clearPropKeys(scaleProp);
-    OT_clearPropKeys(rotProp);
+    OT_fastClearKeys(posProp);
+    OT_fastClearKeys(scaleProp);
+    OT_fastClearKeys(rotProp);
 
     posProp.setTimeVarying(true);
     scaleProp.setTimeVarying(true);
@@ -1245,31 +1461,38 @@ function OT_applyPoint(payloadPath) {
         if (p.keys[hi].hide) { hasOpFade = true; break; }
       }
     }
-    var opProp = (p.touchOpacity && hasOpFade && p.opOwn) ? OT_findProp(OT_findComp(ref.clip, 'Opacity'), 'Opacity') : null;
+    var opCompPt = OT_findComp(ref.clip, 'Opacity');
+    var opPropPtAll = p.opOwn && opCompPt ? OT_findProp(opCompPt, 'Opacity') : null;
+    var opProp = (p.touchOpacity && hasOpFade && opPropPtAll) ? opPropPtAll : null;
     if (opProp) {
-      OT_clearPropKeys(opProp, p.opBase != null ? p.opBase : 100);
+      OT_fastClearKeys(opProp, p.opBase != null ? p.opBase : 100);
       opProp.setTimeVarying(true);
+    } else if (opPropPtAll) {
+      try {
+        if (opPropPtAll.isTimeVarying && opPropPtAll.isTimeVarying()) {
+          OT_fastClearKeys(opPropPtAll, p.opBase != null ? p.opBase : 100);
+        }
+      } catch (eOpPtC) {}
     }
 
+    var tm = null;
+    try { tm = new Time(); } catch (eTm2) {}
     var prevHide = null;
     for (var i = 0; i < p.keys.length; i++) {
       var k = p.keys[i];
-      OT_addKey(posProp, k.t);
-      OT_setKey(posProp, k.t, pixels ? [k.pos[0], k.pos[1]] : [k.pos[0] / sw, k.pos[1] / sh]);
-      OT_addKey(scaleProp, k.t);
-      OT_setKey(scaleProp, k.t, k.scale);
-      OT_addKey(rotProp, k.t);
-      OT_setKey(rotProp, k.t, k.rot);
+      var refreshUI = i === p.keys.length - 1;
+      OT_writeKeyFast(posProp, tm, k.t, pixels ? [k.pos[0], k.pos[1]] : [k.pos[0] / sw, k.pos[1] / sh], refreshUI);
+      OT_writeKeyFast(scaleProp, tm, k.t, k.scale, refreshUI);
+      OT_writeKeyFast(rotProp, tm, k.t, k.rot, refreshUI);
       if (opProp) {
         var curHide = !!k.hide;
-        if (prevHide === null || curHide !== prevHide || i === p.keys.length - 1) {
-          OT_addKey(opProp, k.t);
-          OT_setKey(opProp, k.t, curHide ? 0 : (p.opBase != null ? p.opBase : 100));
+        if (prevHide === null || curHide !== prevHide || refreshUI) {
+          OT_writeKeyFast(opProp, tm, k.t, curHide ? 0 : (p.opBase != null ? p.opBase : 100), refreshUI);
         }
         prevHide = curHide;
       }
     }
-    return OT_res({ ok: true, keys: p.keys.length, units: pixels ? 'pixels' : 'normalised' });
+    return OT_res({ ok: true, keys: p.keys.length, units: pixels ? 'pixels' : 'normalised', hasSafeTransform: !!(safeTrRes && safeTrRes.hasTransform) });
   } catch (e) {
     return OT_res({ ok: false, error: String(e) });
   }

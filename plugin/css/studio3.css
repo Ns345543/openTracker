@@ -60,6 +60,8 @@
 #app #screenPlace .attach-card .grid-2 {gap:10px}
 #app #screenPlace .attach-card .seg {min-height:31px;font-size:12px}
 #app #screenPlace .attach-card .row-between {gap:6px}
+#app #screenPlace .attach-opts {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#app #screenPlace .attach-opts .tiny-toggle {min-height:22px;font-size:11.5px;gap:5px}
 #app #methodHint {margin-top:9px;font-size:12px;line-height:1.45;color:var(--text-secondary)}
 
 @media(max-width:365px){

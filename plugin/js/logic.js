@@ -711,7 +711,7 @@
         t: s.tClip,
         pos: [cx + rx, cy + ry],
         scale: Math.max(1, Math.min(1000, baseScale * scRel)),
-        rot: baseRot + dRot,
+        rot: baseRot + dRot + (opts.spin || 0),
         op: fr && fr.valid ? 100 : 0,
       };
     });
@@ -888,6 +888,107 @@
     return {count, error, grade, metric, tip};
   }
 
+  function _keyVisTag(k) {
+    if (!k) return 'V';
+    if (k.hide) return 'H';
+    if (k.op != null && k.op <= 0) return 'Z';
+    return 'V';
+  }
+
+  function _keyInterpErr(a, b, m, tol) {
+    const dt = b.t - a.t;
+    const u = dt > 1e-9 ? (m.t - a.t) / dt : 0;
+    let worst = 0;
+    if (a.c && b.c && m.c) {
+      const n = Math.min(a.c.length, b.c.length, m.c.length);
+      for (let j = 0; j + 1 < n; j += 2) {
+        const dx = (a.c[j] + (b.c[j] - a.c[j]) * u) - m.c[j];
+        const dy = (a.c[j + 1] + (b.c[j + 1] - a.c[j + 1]) * u) - m.c[j + 1];
+        const d = Math.hypot(dx, dy);
+        if (d > worst) worst = d;
+      }
+    }
+    if (a.pos && b.pos && m.pos) {
+      const dx = (a.pos[0] + (b.pos[0] - a.pos[0]) * u) - m.pos[0];
+      const dy = (a.pos[1] + (b.pos[1] - a.pos[1]) * u) - m.pos[1];
+      const d = Math.hypot(dx, dy);
+      if (d > worst) worst = d;
+    }
+    if (a.scale != null && b.scale != null && m.scale != null) {
+      const sErr = Math.abs((a.scale + (b.scale - a.scale) * u) - m.scale) * 2;
+      if (sErr > worst) worst = sErr;
+    }
+    if (a.rot != null && b.rot != null && m.rot != null) {
+      const rErr = Math.abs((a.rot + (b.rot - a.rot) * u) - m.rot) * 2.5;
+      if (rErr > worst) worst = rErr;
+    }
+    const aOp = a.op != null ? a.op : 100;
+    const bOp = b.op != null ? b.op : 100;
+    const mOp = m.op != null ? m.op : 100;
+    const opErr = Math.abs((aOp + (bOp - aOp) * u) - mOp);
+    if (opErr > Math.max(0.25, tol)) {
+      const normOp = opErr * (tol / Math.max(0.25, tol));
+      if (normOp > worst) worst = normOp;
+    }
+    return worst;
+  }
+
+  /**
+   * Error-bounded RDP keyframe thinning that preserves visibility cuts,
+   * endpoints, and exact Premiere linear interpolation within `maxErr` px.
+   */
+  function thinKeys(keys, maxErr = 0.25) {
+    if (!Array.isArray(keys) || keys.length <= 2 || !(maxErr > 0)) {
+      return Array.isArray(keys) ? keys.slice() : [];
+    }
+    const n = keys.length;
+    const keep = new Uint8Array(n);
+    keep[0] = 1;
+    keep[n - 1] = 1;
+
+    let segStart = 0;
+    while (segStart < n) {
+      const tag = _keyVisTag(keys[segStart]);
+      let segEnd = segStart;
+      while (segEnd + 1 < n && _keyVisTag(keys[segEnd + 1]) === tag) {
+        segEnd += 1;
+      }
+      keep[segStart] = 1;
+      keep[segEnd] = 1;
+      if (segEnd - segStart > 1) {
+        const stack = [[segStart, segEnd]];
+        while (stack.length > 0) {
+          const pair = stack.pop();
+          const s = pair[0];
+          const e = pair[1];
+          if (e - s <= 1) continue;
+          const ks = keys[s];
+          const ke = keys[e];
+          let maxD = 0;
+          let idx = -1;
+          for (let i = s + 1; i < e; i++) {
+            const d = _keyInterpErr(ks, ke, keys[i], maxErr);
+            if (d > maxD) {
+              maxD = d;
+              idx = i;
+            }
+          }
+          if (idx >= 0 && maxD > maxErr) {
+            keep[idx] = 1;
+            stack.push([s, idx], [idx, e]);
+          }
+        }
+      }
+      segStart = segEnd + 1;
+    }
+
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      if (keep[i]) out.push(keys[i]);
+    }
+    return out;
+  }
+
   return {
     solveQuality,
     keySchedule,
@@ -901,5 +1002,6 @@
     makePointKeysKeep,
     makeTextKeys,
     makeShadowKeys,
+    thinKeys,
   };
 });

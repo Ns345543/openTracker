@@ -1537,4 +1537,221 @@ test('attach & Track 3D UI: moveBasis matches nudge translation even when rotate
   assert(/planeInv/.test(panelSrc), 'free/move box drag uses 3D surface Jacobian');
 });
 
+test('Safe Transform & Auto-update: places Transform before Corner Pin, preserves user offsets across re-attach, and spin works in keep mode', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ot-safetr-'));
+  try {
+    const jsxCode = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'host', 'host.jsx'), 'utf8');
+    function makeParam(name, initVal) {
+      let tv = false;
+      let val = initVal;
+      const keys = new Map();
+      return {
+        displayName: name,
+        isTimeVarying: () => tv,
+        setTimeVarying: (b) => { tv = !!b; if (!tv) keys.clear(); },
+        getValue: () => (tv && keys.size ? Array.from(keys.values())[0] : val),
+        setValue: (v) => { val = v; },
+        addKey: (t) => { const s = typeof t === 'number' ? t : t.seconds; if (!keys.has(s)) keys.set(s, val); },
+        setValueAtKey: (t, v) => { keys.set(typeof t === 'number' ? t : t.seconds, v); },
+        getKeys: () => Array.from(keys.keys()).map((t) => ({ seconds: t })),
+        getValueAtKey: (t) => keys.get(t),
+        removeKey: (k) => { keys.delete(typeof k === 'number' ? k : k.seconds); },
+      };
+    }
+
+    const moComp = {
+      displayName: 'Motion',
+      properties: {
+        numItems: 5,
+        0: makeParam('Position', [0.5, 0.5]),
+        1: makeParam('Scale', 100),
+        2: makeParam('Rotation', 0),
+        3: makeParam('Uniform Scale', true),
+        4: makeParam('Anchor Point', [0.5, 0.5]),
+      },
+    };
+    const opComp = { displayName: 'Opacity', properties: { numItems: 1, 0: makeParam('Opacity', 100) } };
+    const comps = [moComp, opComp];
+    comps.push = function () {
+      for (let i = 0; i < arguments.length; i++) { comps[comps.length] = arguments[i]; comps.numItems = comps.length; }
+    };
+    const clipObj = {
+      name: 'Overlay.png',
+      start: { seconds: 0 },
+      end: { seconds: 2 },
+      inPoint: { seconds: 0 },
+      components: {
+        get numItems() { return comps.length; },
+        0: moComp,
+        1: opComp,
+      },
+      projectItem: { getProjectMetadata: () => '<VideoInfo>1920 x 1080</VideoInfo>' },
+    };
+    const sandbox = {
+      app: {
+        version: '24.0.0',
+        enableQE: () => {},
+        project: {
+          activeSequence: {
+            timebase: String(254016000000 / 30),
+            frameSizeHorizontal: 1920,
+            frameSizeVertical: 1080,
+            videoTracks: { numTracks: 1, 0: { clips: { numItems: 1, 0: clipObj } } },
+          },
+        },
+      },
+      qe: {
+        project: {
+          getVideoEffectByName: (n) => ({ name: n }),
+          getActiveSequence: () => ({
+            getVideoTrackAt: () => ({
+              numItems: 1,
+              getItemAt: () => ({
+                name: 'Overlay.png',
+                start: { secs: 0 },
+                addVideoEffect: (fx) => {
+                  const idx = comps.length;
+                  let nc;
+                  if (fx.name === 'Transform') {
+                    nc = {
+                      displayName: 'Transform',
+                      properties: {
+                        numItems: 6,
+                        0: makeParam('Position', [0.5, 0.5]),
+                        1: makeParam('Anchor Point', [0.5, 0.5]),
+                        2: makeParam('Scale Height', 1),
+                        3: makeParam('Scale Width', 1),
+                        4: makeParam('Rotation', 0),
+                        5: makeParam('Uniform Scale', true),
+                      },
+                    };
+                  } else {
+                    nc = {
+                      displayName: 'Corner Pin',
+                      properties: {
+                        numItems: 4,
+                        0: makeParam('Upper Left', [0, 0]),
+                        1: makeParam('Upper Right', [1, 0]),
+                        2: makeParam('Lower Right', [1, 1]),
+                        3: makeParam('Lower Left', [0, 1]),
+                      },
+                    };
+                  }
+                  comps[idx] = nc;
+                  clipObj.components[idx] = nc;
+                },
+              }),
+            }),
+          }),
+        },
+      },
+      File: function (p) {
+        return {
+          fsName: p,
+          exists: fs.existsSync(p),
+          parent: { exists: fs.existsSync(path.dirname(p)), create: () => fs.mkdirSync(path.dirname(p), { recursive: true }) },
+          open: () => true,
+          read: () => fs.readFileSync(p, 'utf8'),
+          write: (t) => { fs.writeFileSync(p, t, 'utf8'); return true; },
+          close: () => true,
+          remove: () => { try { fs.unlinkSync(p); } catch (_) {} },
+        };
+      },
+      Time: function () { this.seconds = 0; },
+      Folder: { temp: { fsName: tmpDir } },
+    };
+    vm.runInNewContext(jsxCode, sandbox);
+
+    const pPath = path.join(tmpDir, 'payload.json');
+    fs.writeFileSync(pPath, JSON.stringify({
+      track: 0, clip: 0, mode: 'plane', safeTransform: true, transformAnchor: [480, 270],
+      nw: 1920, nh: 1080, seq: { w: 1920, h: 1080 }, opOwn: true, opBase: 100,
+      keys: [{ t: 0, c: [100, 100, 1820, 100, 1820, 980, 100, 980], op: 100 }],
+    }));
+
+    const r1 = JSON.parse(sandbox.OT_applyPlane(pPath));
+    assert.strictEqual(r1.ok, true);
+    assert.strictEqual(r1.hasSafeTransform, true, 'Safe Transform added before Corner Pin');
+    assert.strictEqual(comps[2].displayName, 'Transform');
+    assert.strictEqual(comps[3].displayName, 'Corner Pin');
+    approx(comps[2].properties[0].getValue()[0], 0.25, 1e-4, 'Transform centered on graphic anchor');
+    approx(comps[2].properties[2].getValue(), 1, 1e-4, 'Transform Scale Height keeps native 1.0 (100%) instead of 100x blow-up');
+    approx(comps[2].properties[3].getValue(), 1, 1e-4, 'Transform Scale Width keeps native 1.0 (100%)');
+
+    // User manually moves/scales/rotates Transform inside Premiere
+    comps[2].properties[0].setValue([0.65, 0.35]);
+    comps[2].properties[2].setValue(1.35);
+    comps[2].properties[4].setValue(22);
+    const st = JSON.parse(sandbox.OT_tetherState(0, 0));
+    assert.strictEqual(st.hasSafeTransform, true);
+    assert.strictEqual(st.transformDirty, true);
+
+    // Fast live Auto-update re-attach preserves user's Transform edits & updates Corner Pin cleanly
+    fs.writeFileSync(pPath, JSON.stringify({
+      track: 0, clip: 0, mode: 'plane', fast: true, safeTransform: true, transformAnchor: [480, 270],
+      nw: 1920, nh: 1080, seq: { w: 1920, h: 1080 }, opOwn: true, opBase: 100,
+      keys: [
+        { t: 0, c: [120, 120, 1800, 120, 1800, 960, 120, 960], op: 100 },
+        { t: 0.5, c: [140, 140, 1820, 140, 1820, 980, 140, 980], op: 100 },
+      ],
+    }));
+    const r2 = JSON.parse(sandbox.OT_applyPlane(pPath));
+    assert.strictEqual(r2.ok, true);
+    approx(comps[2].properties[0].getValue()[0], 0.65, 1e-4, 'Transform X preserved across fast re-attach');
+    approx(comps[2].properties[2].getValue(), 1.35, 1e-4, 'Transform Scale Height preserved across fast re-attach');
+    approx(comps[2].properties[4].getValue(), 22, 1e-4, 'Transform rotation preserved across fast re-attach');
+    assert.strictEqual(comps[3].properties[0].getKeys().length, 2, 'Fast Corner Pin re-attach writes updated keys');
+
+    // OT_clear resets Transform back to neutral native units (Scale = 1.0, Rotation = 0)
+    sandbox.OT_clear(0, 0);
+    approx(comps[2].properties[2].getValue(), 1, 1e-4, 'OT_clear resets Transform Scale Height to 1.0');
+    approx(comps[2].properties[4].getValue(), 0, 1e-4, 'OT_clear resets Transform rotation');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // thinKeys keeps accuracy and visibility transitions while pruning linear runs
+  const linKeys = [];
+  for (let i = 0; i <= 20; i++) {
+    linKeys.push({
+      t: i / 30,
+      c: [100 + i * 5, 200, 300 + i * 5, 200, 300 + i * 5, 400, 100 + i * 5, 400],
+      op: i >= 12 ? 0 : 100,
+      hide: i >= 12,
+    });
+  }
+  const thinnedLin = logic.thinKeys(linKeys, 0.25);
+  assert(thinnedLin.length <= 5, `Linear run with visibility step thins cleanly (${thinnedLin.length})`);
+  assert.strictEqual(thinnedLin[0].t, linKeys[0].t);
+  assert.strictEqual(thinnedLin[thinnedLin.length - 1].t, linKeys[20].t);
+  assert(thinnedLin.some((k) => k.hide === false && Math.abs(k.t - 11 / 30) < 1e-6), 'Last visible key kept');
+  assert(thinnedLin.some((k) => k.hide === true && Math.abs(k.t - 12 / 30) < 1e-6), 'First hidden key kept');
+
+  const curveKeys = [];
+  for (let i = 0; i <= 20; i++) {
+    const bump = Math.sin((i / 20) * Math.PI) * 18;
+    curveKeys.push({ t: i / 30, pos: [500 + i * 3, 500 + bump], scale: 100, rot: 0, op: 100 });
+  }
+  const thinnedCurve = logic.thinKeys(curveKeys, 0.25);
+  assert(thinnedCurve.length > 4 && thinnedCurve.length < curveKeys.length, 'Curved motion keeps intermediate keys');
+
+  // makePointKeysKeep respects spin offset
+  const solve = { ok: true, width: 1920, height: 1080, frames: 2, f: 1200, cx: 960, cy: 540, fps: 30 };
+  const tr = {
+    refFrame: 0,
+    frames: [
+      { frame: 0, valid: true, cx: 960, cy: 540, scale: 100, rot: 0 },
+      { frame: 1, valid: true, cx: 970, cy: 540, scale: 100, rot: 3 },
+    ],
+  };
+  const keepRes = logic.makePointKeysKeep(tr, solve, { seqW: 1920, seqH: 1080, spin: 25 });
+  approx(keepRes.keys[0].rot, 25, 1e-6);
+  approx(keepRes.keys[1].rot, 28, 1e-6);
+
+  const panelSrc = fs.readFileSync(path.join(__dirname, '..', 'plugin', 'js', 'panel.js'), 'utf8');
+  assert(/scheduleLiveUpdate/.test(panelSrc) && /safeTransform/.test(panelSrc), 'Auto-update & Safe Transform wired');
+  assert(/attachCache/.test(panelSrc) && /thinKeys/.test(panelSrc) && /opts\.fast === true/.test(panelSrc), 'Fast Auto-update path wired in panel.js');
+  assert(!/pollPremiere\(false\)/.test(panelSrc), 'Track 3D must not auto-load clips via pollPremiere(false)');
+});
+
 console.log(`\nTotal passed: ${passed}`);
